@@ -10,6 +10,7 @@ import json
 import os
 import secrets
 import subprocess
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -47,6 +48,8 @@ ADMIN_ENABLED = os.environ.get("GPTADMIN_COOKIE_AUTH_ADMIN_ENABLED", "1") == "1"
 INVITE_SETUP_ENABLED = os.environ.get("GPTADMIN_COOKIE_AUTH_INVITE_SETUP_ENABLED", "1") == "1"
 SERVICE_GRANT_CORE = os.environ.get("SSO_SERVICE_GRANTS_CORE", "/app/service-grants")
 SERVICE_GRANT_OWNER = os.environ.get("SSO_SERVICE_GRANTS_OWNER", "")
+SERVICE_GRANT_TRUSTED_PEERS = frozenset(filter(None, os.environ.get("SSO_SERVICE_GRANTS_TRUSTED_PEERS", "").split(",")))
+SERVICE_GRANT_SLOTS = threading.BoundedSemaphore(4)
 
 
 def read_site_catalog() -> list[str]:
@@ -1409,8 +1412,11 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path in ("/service-grants/verify", "/service-grants/issue", "/service-grants/revoke"):
+        if parsed.path in ("/service-grants/verify", "/service-grants/issue", "/service-grants/revoke", "/service-grants/rotate-audit"):
             action = parsed.path.rsplit("/", 1)[-1]
+            if action == "verify" and self.client_address[0] not in SERVICE_GRANT_TRUSTED_PEERS:
+                self._send_json(403, {"error": "untrusted verifier"})
+                return
             data = self._read_json()
             if data is None or parsed.query:
                 self._send_json(400, {"error": "invalid request"})
@@ -1434,21 +1440,27 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
                     return
                 if not self._require_passkey_write():
                     return
-                expected = {"subject", "approve"} if action == "issue" else {"grant_id", "approve"}
+                expected = {"subject", "approve"} if action == "issue" else ({"approve"} if action == "rotate-audit" else {"grant_id", "approve"})
                 if set(data) != expected or data.get("approve") is not True:
                     self._send_json(400, {"error": "explicit approval required"})
                     return
                 request = {"action": action, "actor": actor, **{k: v for k, v in data.items() if k != "approve"}}
-            try:
-                result = subprocess.run([SERVICE_GRANT_CORE], input=json.dumps(request), text=True,
-                                        capture_output=True, timeout=5, check=True)
-                reply = json.loads(result.stdout)
-                status = reply.pop("status")
-                if status not in (200, 201, 400, 401, 403, 404, 503):
-                    raise ValueError("invalid grant status")
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-                self._send_json(503, {"error": "service grants unavailable"})
+            if not SERVICE_GRANT_SLOTS.acquire(blocking=False):
+                self._send_json(503, {"error": "service grants busy"})
                 return
+            try:
+                try:
+                    result = subprocess.run([SERVICE_GRANT_CORE], input=json.dumps(request), text=True,
+                                            capture_output=True, timeout=5, check=True)
+                    reply = json.loads(result.stdout)
+                    status = reply.pop("status")
+                    if status not in (200, 201, 400, 401, 403, 404, 503):
+                        raise ValueError("invalid grant status")
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                    self._send_json(503, {"error": "service grants unavailable"})
+                    return
+            finally:
+                SERVICE_GRANT_SLOTS.release()
             self._send_json(status, reply)
             return
         if parsed.path == "/admin":

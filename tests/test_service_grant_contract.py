@@ -35,6 +35,9 @@ class ServiceGrantContract(unittest.TestCase):
                        GPTADMIN_COOKIE_AUTH_SITE_CATALOG=str(root / "sites.json"),
                        SSO_SERVICE_GRANTS_CORE=str(root / "service-grants"),
                        SSO_SERVICE_GRANTS_FILE=str(root / "grants.json"),
+                       SSO_SERVICE_GRANTS_AUDIT_MAX_BYTES="1048576",
+                       SSO_SERVICE_GRANTS_STATE_MAX_BYTES="1048576",
+                       SSO_SERVICE_GRANTS_TRUSTED_PEERS="127.0.0.1",
                        SSO_SERVICE_GRANTS_OWNER="owner")
             process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")],
                                        cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
@@ -90,6 +93,11 @@ class ServiceGrantContract(unittest.TestCase):
                 auth = {"Authorization":"Bearer "+issued["token"], "Content-Type":"application/json"}
                 status, _, body = call("POST", "/service-grants/verify", json.dumps(scope), auth)
                 self.assertEqual(200, status); self.assertEqual("service:test", json.loads(body)["subject"])
+                audit = [json.loads(line) for line in (root / "grants.json.audit").read_text().splitlines()]
+                self.assertEqual({"decision":"allow", "subject":"service:test", "grant_id":issued["grant_id"], **scope},
+                                 {k:audit[-1][k] for k in ("decision", "subject", "grant_id", "audience", "method", "path")})
+                self.assertGreater(audit[-1]["at"], 0)
+                self.assertNotIn(issued["token"], json.dumps(audit))
                 self.assertEqual(403, call("POST", "/service-grants/verify", json.dumps({**scope, "method":"HEAD"}), auth)[0])
                 self.assertEqual(403, call("POST", "/service-grants/verify", json.dumps({**scope, "path":"/api/sessions"}), auth)[0])
                 self.assertEqual(403, call("POST", "/service-grants/verify", json.dumps({**scope, "audience":"https://wrong.example"}), auth)[0])
@@ -111,6 +119,9 @@ class ServiceGrantContract(unittest.TestCase):
                 self.assertEqual(200, call("POST", "/service-grants/revoke", json.dumps({"grant_id":issued["grant_id"], "approve":True}), owner_headers)[0])
                 self.assertEqual(401, call("POST", "/service-grants/verify", json.dumps(scope), auth)[0])
                 self.assertEqual(200, call("POST", "/service-grants/verify", json.dumps(scope), {**auth, "Authorization":"Bearer "+second["token"]})[0])
+                self.assertEqual(200, call("POST", "/service-grants/rotate-audit", json.dumps({"approve":True}), owner_headers)[0])
+                self.assertTrue((root / "grants.json.audit.1").exists())
+                self.assertEqual(200, call("POST", "/service-grants/verify", json.dumps(scope), {**auth, "Authorization":"Bearer "+second["token"]})[0])
                 process.terminate(); process.wait(timeout=5)
                 process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 for _ in range(100):
@@ -124,6 +135,48 @@ class ServiceGrantContract(unittest.TestCase):
                 state = json.loads((root / "grants.json").read_text())
                 self.assertEqual(["issue", "issue", "revoke"], [e["action"] for e in state["audit"]])
                 self.assertNotIn(issued["token"], json.dumps(state))
+                process.terminate(); process.wait(timeout=5)
+                env["SSO_SERVICE_GRANTS_STATE_MAX_BYTES"] = str((root / "grants.json").stat().st_size + 300)
+                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for _ in range(100):
+                    try:
+                        self.assertEqual(503, call("POST", "/service-grants/issue", json.dumps({"subject":"service:third", "approve":True}), owner_headers)[0]); break
+                    except (ConnectionRefusedError, ConnectionResetError):
+                        time.sleep(0.05)
+                else:
+                    self.fail("isolated SSO did not restart for state reserve")
+                self.assertEqual(200, call("POST", "/service-grants/revoke", json.dumps({"grant_id":second["grant_id"], "approve":True}), owner_headers)[0])
+                self.assertEqual(401, call("POST", "/service-grants/verify", json.dumps(scope), {**auth, "Authorization":"Bearer "+second["token"]})[0])
+                process.terminate(); process.wait(timeout=5)
+                env["SSO_SERVICE_GRANTS_STATE_MAX_BYTES"] = "1"
+                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for _ in range(100):
+                    try:
+                        self.assertEqual(503, call("POST", "/service-grants/verify", json.dumps(scope), auth)[0]); break
+                    except (ConnectionRefusedError, ConnectionResetError):
+                        time.sleep(0.05)
+                else:
+                    self.fail("isolated SSO did not restart with bounded state")
+                process.terminate(); process.wait(timeout=5)
+                env["SSO_SERVICE_GRANTS_STATE_MAX_BYTES"] = "1048576"
+                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for _ in range(100):
+                    try:
+                        c = http.client.HTTPConnection("127.0.0.1", port, timeout=1); c.request("GET", "/healthz"); c.getresponse().read(); c.close(); break
+                    except ConnectionRefusedError:
+                        time.sleep(0.05)
+                with (root / "grants.json.audit").open("ab") as f:
+                    f.truncate(1048576)
+                process.terminate(); process.wait(timeout=5)
+                env.pop("SSO_SERVICE_GRANTS_TRUSTED_PEERS", None)
+                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for _ in range(100):
+                    try:
+                        self.assertEqual(403, call("POST", "/service-grants/verify", json.dumps(scope), auth)[0]); break
+                    except (ConnectionRefusedError, ConnectionResetError):
+                        time.sleep(0.05)
+                else:
+                    self.fail("isolated SSO did not restart without trusted peers")
             finally:
                 process.terminate()
                 process.wait(timeout=5)

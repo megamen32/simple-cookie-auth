@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"syscall"
 	"time"
 )
@@ -57,11 +58,12 @@ type response struct {
 }
 
 var subjectRE = regexp.MustCompile(`^service:[a-z0-9][a-z0-9._-]{0,63}$`)
+var actorRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 func decide(s state, r request, now int64, random []byte) (state, response, bool) {
 	switch r.Action {
 	case "issue":
-		if r.Actor == "" || !subjectRE.MatchString(r.Subject) || len(random) != 48 {
+		if !actorRE.MatchString(r.Actor) || !subjectRE.MatchString(r.Subject) || len(random) != 48 {
 			return s, response{Status: 400}, false
 		}
 		id, token := hex.EncodeToString(random[:16]), hex.EncodeToString(random[16:])
@@ -70,7 +72,7 @@ func decide(s state, r request, now int64, random []byte) (state, response, bool
 		s.Audit = append(s.Audit, event{Action: "issue", GrantID: id, Actor: r.Actor, At: now})
 		return s, response{Status: 201, GrantID: id, Subject: r.Subject, Token: token}, true
 	case "revoke":
-		if r.Actor == "" || r.GrantID == "" {
+		if !actorRE.MatchString(r.Actor) || r.GrantID == "" {
 			return s, response{Status: 400}, false
 		}
 		for i := range s.Grants {
@@ -105,6 +107,10 @@ func run(filename string, r request) (response, error) {
 	if filename == "" {
 		return response{}, errors.New("missing state path")
 	}
+	stateLimit, err := strconv.ParseInt(os.Getenv("SSO_SERVICE_GRANTS_STATE_MAX_BYTES"), 10, 64)
+	if err != nil || stateLimit <= 0 {
+		return response{}, errors.New("missing state capacity")
+	}
 	lock, err := os.OpenFile(filename+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return response{}, err
@@ -114,13 +120,43 @@ func run(filename string, r request) (response, error) {
 		return response{}, err
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	if r.Action == "rotate-audit" {
+		if r.Actor == "" {
+			return response{Status: 400}, nil
+		}
+		if _, err := os.Stat(filename + ".audit.1"); err == nil {
+			return response{Status: 503}, nil
+		} else if !os.IsNotExist(err) {
+			return response{}, err
+		}
+		if err := os.Rename(filename+".audit", filename+".audit.1"); err != nil {
+			return response{}, err
+		}
+		d, err := os.Open(filepath.Dir(filename))
+		if err != nil {
+			return response{}, err
+		}
+		defer d.Close()
+		if err := d.Sync(); err != nil {
+			return response{}, err
+		}
+		return response{Status: 200}, nil
+	}
 	var s state
-	b, err := os.ReadFile(filename)
+	var b []byte
+	fstate, err := os.Open(filename)
 	if err != nil && !os.IsNotExist(err) {
 		return response{}, err
 	}
-	if err == nil && json.Unmarshal(b, &s) != nil {
-		return response{}, errors.New("invalid state")
+	if err == nil {
+		b, err = io.ReadAll(io.LimitReader(fstate, stateLimit+1))
+		fstate.Close()
+		if err != nil || int64(len(b)) > stateLimit {
+			return response{}, errors.New("state capacity exceeded")
+		}
+		if json.Unmarshal(b, &s) != nil {
+			return response{}, errors.New("invalid state")
+		}
 	}
 	var random []byte
 	if r.Action == "issue" {
@@ -130,12 +166,68 @@ func run(filename string, r request) (response, error) {
 		}
 	}
 	next, result, changed := decide(s, r, time.Now().Unix(), random)
+	if r.Action == "verify" && result.Allowed {
+		limit, err := strconv.ParseInt(os.Getenv("SSO_SERVICE_GRANTS_AUDIT_MAX_BYTES"), 10, 64)
+		if err != nil || limit <= 0 {
+			return response{}, errors.New("missing audit capacity")
+		}
+		entry, err := json.Marshal(struct {
+			Decision string `json:"decision"`
+			Subject  string `json:"subject"`
+			GrantID  string `json:"grant_id"`
+			At       int64  `json:"at"`
+			Audience string `json:"audience"`
+			Method   string `json:"method"`
+			Path     string `json:"path"`
+		}{"allow", result.Subject, result.GrantID, time.Now().Unix(), audience, "GET", path})
+		if err != nil {
+			return response{}, err
+		}
+		f, err := os.OpenFile(filename+".audit", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			return response{}, err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil || info.Size()+int64(len(entry)+1) > limit {
+			return response{}, errors.New("audit capacity exceeded")
+		}
+		if _, err = f.Write(append(entry, '\n')); err != nil {
+			return response{}, err
+		}
+		if err = f.Sync(); err != nil {
+			return response{}, err
+		}
+		d, err := os.Open(filepath.Dir(filename))
+		if err != nil {
+			return response{}, err
+		}
+		err = d.Sync()
+		d.Close()
+		if err != nil {
+			return response{}, err
+		}
+	}
 	if !changed {
 		return result, nil
 	}
 	b, err = json.Marshal(next)
 	if err != nil {
 		return response{}, err
+	}
+	if int64(len(b)) > stateLimit {
+		return response{}, errors.New("state capacity exceeded")
+	}
+	if r.Action == "issue" {
+		active := 0
+		for _, g := range next.Grants {
+			if !g.Revoked {
+				active++
+			}
+		}
+		if int64(len(b))+int64(active)*512 > stateLimit {
+			return response{}, errors.New("revocation reserve exhausted")
+		}
 	}
 	f, err := os.CreateTemp(filepath.Dir(filename), ".grants-*")
 	if err != nil {
