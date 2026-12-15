@@ -1,0 +1,133 @@
+"""Black-box contract for the proposed SSO service-grant verification boundary."""
+import http.client
+import json
+import os
+import re
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from urllib.parse import urlencode
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ServiceGrantContract(unittest.TestCase):
+    def test_unknown_service_credential_is_rejected(self):
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+            root = Path(directory)
+            subprocess.run(["go", "build", "-o", str(root / "service-grants"), str(ROOT / "service-grants/main.go")], check=True)
+            password_hash = subprocess.check_output(["openssl", "passwd", "-apr1", "-salt", "fixtures", "synthetic-password"], text=True).strip()
+            (root / "users").write_text("owner:" + password_hash + "\n")
+            (root / "secret").write_text("isolated-fixture-secret-only")
+            (root / "sites.json").write_text("[]")
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            env = dict(os.environ, GPTADMIN_COOKIE_AUTH_HOST="127.0.0.1",
+                       GPTADMIN_COOKIE_AUTH_PORT=str(port),
+                       GPTADMIN_COOKIE_AUTH_HTPASSWD=str(root / "users"),
+                       GPTADMIN_COOKIE_AUTH_SECRET_FILE=str(root / "secret"),
+                       GPTADMIN_COOKIE_AUTH_ACCESS_DB=str(root / "access.sqlite3"),
+                       GPTADMIN_COOKIE_AUTH_SITE_CATALOG=str(root / "sites.json"),
+                       SSO_SERVICE_GRANTS_CORE=str(root / "service-grants"),
+                       SSO_SERVICE_GRANTS_FILE=str(root / "grants.json"),
+                       SSO_SERVICE_GRANTS_OWNER="owner")
+            process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")],
+                                       cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+            try:
+                for _ in range(100):
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                        conn.request("POST", "/service-grants/verify", body='{"audience":"https://agent.bezrabotnyi.com","method":"GET","path":"/api/rag/qdrant-ready"}',
+                                     headers={"Authorization": "Bearer synthetic-invalid",
+                                              "Content-Type": "application/json"})
+                        response = conn.getresponse()
+                        response.read()
+                        self.assertEqual(401, response.status)
+                        break
+                    except (ConnectionRefusedError, ConnectionResetError):
+                        if process.poll() is not None:
+                            self.fail("isolated SSO failed to start")
+                        time.sleep(0.05)
+                else:
+                    self.fail("isolated SSO did not start")
+                def call(method, path, body=None, headers=None):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                    c.request(method, path, body=body, headers=headers or {})
+                    r = c.getresponse(); result = (r.status, r.getheaders(), r.read()); c.close()
+                    return result
+                status, headers, body = call("GET", "/login")
+                self.assertEqual(200, status)
+                csrf = re.search(rb'name="csrf" value="([^"]+)"', body)
+                csrf_name = re.search(rb'name="csrf_cookie_name" value="([^"]+)"', body)
+                self.assertIsNotNone(csrf); self.assertIsNotNone(csrf_name)
+                cookie = next(v.split(";", 1)[0] for k, v in headers if k.lower() == "set-cookie" and v.startswith(csrf_name.group(1).decode()+"="))
+                form = urlencode({"username":"owner", "password":"synthetic-password", "rd":"/", "csrf":csrf.group(1).decode(), "csrf_cookie_name":csrf_name.group(1).decode()})
+                status, headers, _ = call("POST", "/login", form, {"Origin":"https://auth.bezrabotnyi.com", "Content-Type":"application/x-www-form-urlencoded", "Cookie":cookie})
+                self.assertEqual(302, status)
+                owner = next(v.split(";", 1)[0] for k, v in headers if k.lower() == "set-cookie" and v.startswith("gptadmin_auth="))
+                status, headers, body = call("GET", "/admin", headers={"Cookie":owner})
+                self.assertEqual(200, status)
+                csrf = re.search(rb'name="csrf" value="([^"]+)"', body).group(1).decode()
+                csrf_name = re.search(rb'name="csrf_cookie_name" value="([^"]+)"', body).group(1).decode()
+                csrf_cookie = next(v.split(";", 1)[0] for k,v in headers if k.lower()=="set-cookie" and v.startswith(csrf_name+"="))
+                owner_headers = {"Cookie":owner+"; "+csrf_cookie, "Origin":"https://auth.bezrabotnyi.com", "Content-Type":"application/json", "X-CSRF-Cookie-Name":csrf_name, "X-CSRF-Token":csrf}
+                self.assertEqual(403, call("POST", "/service-grants/issue", json.dumps({"subject":"service:test", "approve":True}), {"Content-Type":"application/json"})[0])
+                no_csrf = {k:v for k,v in owner_headers.items() if k != "X-CSRF-Token"}
+                self.assertEqual(403, call("POST", "/service-grants/issue", json.dumps({"subject":"service:test", "approve":True}), no_csrf)[0])
+                status, _, _ = call("POST", "/service-grants/issue", json.dumps({"subject":"service:test", "approve":False}), owner_headers)
+                self.assertEqual(400, status)
+                status, _, body = call("POST", "/service-grants/issue", json.dumps({"subject":"service:test", "approve":True}), owner_headers)
+                self.assertEqual(201, status); issued = json.loads(body)
+                status, _, body = call("POST", "/service-grants/issue", json.dumps({"subject":"service:second", "approve":True}), owner_headers)
+                self.assertEqual(201, status); second = json.loads(body)
+                scope = {"audience":"https://agent.bezrabotnyi.com", "method":"GET", "path":"/api/rag/qdrant-ready"}
+                auth = {"Authorization":"Bearer "+issued["token"], "Content-Type":"application/json"}
+                status, _, body = call("POST", "/service-grants/verify", json.dumps(scope), auth)
+                self.assertEqual(200, status); self.assertEqual("service:test", json.loads(body)["subject"])
+                self.assertEqual(403, call("POST", "/service-grants/verify", json.dumps({**scope, "method":"HEAD"}), auth)[0])
+                self.assertEqual(403, call("POST", "/service-grants/verify", json.dumps({**scope, "path":"/api/sessions"}), auth)[0])
+                self.assertEqual(403, call("POST", "/service-grants/verify", json.dumps({**scope, "audience":"https://wrong.example"}), auth)[0])
+                self.assertEqual(400, call("POST", "/service-grants/verify", json.dumps(scope), {**auth, "Cookie":owner})[0])
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                c.putrequest("POST", "/service-grants/verify"); c.putheader("Content-Type", "application/json")
+                c.putheader("Authorization", "Bearer "+issued["token"]); c.putheader("Authorization", "Bearer other")
+                payload = json.dumps(scope).encode(); c.putheader("Content-Length", str(len(payload))); c.endheaders(payload)
+                r = c.getresponse(); self.assertEqual(400, r.status); r.read(); c.close()
+                process.terminate(); process.wait(timeout=5)
+                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for _ in range(100):
+                    try:
+                        self.assertEqual(200, call("POST", "/service-grants/verify", json.dumps(scope), auth)[0]); break
+                    except (ConnectionRefusedError, ConnectionResetError):
+                        time.sleep(0.05)
+                else:
+                    self.fail("isolated SSO did not restart")
+                self.assertEqual(200, call("POST", "/service-grants/revoke", json.dumps({"grant_id":issued["grant_id"], "approve":True}), owner_headers)[0])
+                self.assertEqual(401, call("POST", "/service-grants/verify", json.dumps(scope), auth)[0])
+                self.assertEqual(200, call("POST", "/service-grants/verify", json.dumps(scope), {**auth, "Authorization":"Bearer "+second["token"]})[0])
+                process.terminate(); process.wait(timeout=5)
+                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for _ in range(100):
+                    try:
+                        self.assertEqual(401, call("POST", "/service-grants/verify", json.dumps(scope), auth)[0]); break
+                    except (ConnectionRefusedError, ConnectionResetError):
+                        time.sleep(0.05)
+                else:
+                    self.fail("isolated SSO did not restart after revocation")
+                self.assertEqual(204, call("GET", "/check", headers={"Cookie":owner})[0])
+                state = json.loads((root / "grants.json").read_text())
+                self.assertEqual(["issue", "issue", "revoke"], [e["action"] for e in state["audit"]])
+                self.assertNotIn(issued["token"], json.dumps(state))
+            finally:
+                process.terminate()
+                process.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

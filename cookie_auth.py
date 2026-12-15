@@ -45,6 +45,8 @@ ACCESS_DB = os.environ.get(
 SITE_CATALOG_FILE = os.environ.get("GPTADMIN_COOKIE_AUTH_SITE_CATALOG", "/app/sites.json")
 ADMIN_ENABLED = os.environ.get("GPTADMIN_COOKIE_AUTH_ADMIN_ENABLED", "1") == "1"
 INVITE_SETUP_ENABLED = os.environ.get("GPTADMIN_COOKIE_AUTH_INVITE_SETUP_ENABLED", "1") == "1"
+SERVICE_GRANT_CORE = os.environ.get("SSO_SERVICE_GRANTS_CORE", "/app/service-grants")
+SERVICE_GRANT_OWNER = os.environ.get("SSO_SERVICE_GRANTS_OWNER", "")
 
 
 def read_site_catalog() -> list[str]:
@@ -1407,6 +1409,48 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in ("/service-grants/verify", "/service-grants/issue", "/service-grants/revoke"):
+            action = parsed.path.rsplit("/", 1)[-1]
+            data = self._read_json()
+            if data is None or parsed.query:
+                self._send_json(400, {"error": "invalid request"})
+                return
+            auth = self.headers.get_all("Authorization", [])
+            if action == "verify":
+                if self.headers.get("Cookie") or len(auth) > 1:
+                    self._send_json(400, {"error": "ambiguous authorization"})
+                    return
+                if len(auth) != 1 or not auth[0].startswith("Bearer ") or not auth[0][7:]:
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                if set(data) != {"audience", "method", "path"}:
+                    self._send_json(400, {"error": "invalid request"})
+                    return
+                request = {"action": action, "token": auth[0][7:], **data}
+            else:
+                actor = self._admin_user()
+                if auth or not SERVICE_GRANT_OWNER or actor != SERVICE_GRANT_OWNER:
+                    self._send_json(403, {"error": "forbidden"})
+                    return
+                if not self._require_passkey_write():
+                    return
+                expected = {"subject", "approve"} if action == "issue" else {"grant_id", "approve"}
+                if set(data) != expected or data.get("approve") is not True:
+                    self._send_json(400, {"error": "explicit approval required"})
+                    return
+                request = {"action": action, "actor": actor, **{k: v for k, v in data.items() if k != "approve"}}
+            try:
+                result = subprocess.run([SERVICE_GRANT_CORE], input=json.dumps(request), text=True,
+                                        capture_output=True, timeout=5, check=True)
+                reply = json.loads(result.stdout)
+                status = reply.pop("status")
+                if status not in (200, 201, 400, 401, 403, 404, 503):
+                    raise ValueError("invalid grant status")
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                self._send_json(503, {"error": "service grants unavailable"})
+                return
+            self._send_json(status, reply)
+            return
         if parsed.path == "/admin":
             data = self._form_data()
             admin = self._admin_user()
