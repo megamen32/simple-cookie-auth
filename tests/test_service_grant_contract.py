@@ -80,6 +80,29 @@ class ServiceGrantContract(unittest.TestCase):
                 csrf_name = re.search(rb'name="csrf_cookie_name" value="([^"]+)"', body).group(1).decode()
                 csrf_cookie = next(v.split(";", 1)[0] for k,v in headers if k.lower()=="set-cookie" and v.startswith(csrf_name+"="))
                 owner_headers = {"Cookie":owner+"; "+csrf_cookie, "Origin":"https://auth.bezrabotnyi.com", "Content-Type":"application/json", "X-CSRF-Cookie-Name":csrf_name, "X-CSRF-Token":csrf}
+                lost_request = {"subject":"service:lost", "approve":True, "operation_id":"synthetic-operation-lost"}
+                status, _, body = call("POST", "/service-grants/issue", json.dumps(lost_request), owner_headers)
+                self.assertEqual(201, status)
+                lost_id = json.loads(body)["grant_id"]
+                status, _, _ = call("POST", "/service-grants/issue", json.dumps(lost_request), owner_headers)
+                self.assertEqual(409, status)
+                self.assertEqual(409, call("POST", "/service-grants/issue", json.dumps({**lost_request, "subject":"service:other"}), owner_headers)[0])
+                process.terminate(); process.wait(timeout=5)
+                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for _ in range(100):
+                    try:
+                        status, _, body = call("POST", "/service-grants/reconcile", json.dumps({"operation_id":"synthetic-operation-lost", "approve":True}), owner_headers)
+                        break
+                    except (ConnectionRefusedError, ConnectionResetError):
+                        time.sleep(0.05)
+                else:
+                    self.fail("isolated SSO did not restart after lost issuance response")
+                self.assertEqual(200, status); self.assertEqual(lost_id, json.loads(body)["grant_id"])
+                self.assertEqual(200, call("POST", "/service-grants/revoke", json.dumps({"grant_id":lost_id, "approve":True}), owner_headers)[0])
+                self.assertEqual(200, call("POST", "/service-grants/revoke", json.dumps({"grant_id":lost_id, "approve":True}), owner_headers)[0])
+                self.assertEqual(409, call("POST", "/service-grants/issue", json.dumps(lost_request), owner_headers)[0])
+                status, _, body = call("POST", "/service-grants/reconcile", json.dumps({"operation_id":"synthetic-operation-lost", "approve":True}), owner_headers)
+                self.assertEqual(200, status); self.assertTrue(json.loads(body)["revoked"])
                 self.assertEqual(403, call("POST", "/service-grants/issue", json.dumps({"subject":"service:test", "approve":True}), {"Content-Type":"application/json"})[0])
                 no_csrf = {k:v for k,v in owner_headers.items() if k != "X-CSRF-Token"}
                 self.assertEqual(403, call("POST", "/service-grants/issue", json.dumps({"subject":"service:test", "approve":True}), no_csrf)[0])
@@ -133,7 +156,9 @@ class ServiceGrantContract(unittest.TestCase):
                     self.fail("isolated SSO did not restart after revocation")
                 self.assertEqual(204, call("GET", "/check", headers={"Cookie":owner})[0])
                 state = json.loads((root / "grants.json").read_text())
-                self.assertEqual(["issue", "issue", "revoke"], [e["action"] for e in state["audit"]])
+                self.assertEqual(["issue", "reconcile", "revoke", "reconcile", "issue", "issue", "revoke"], [e["action"] for e in state["audit"]])
+                self.assertEqual("synthetic-operation-lost", state["audit"][0]["operation_id"])
+                self.assertEqual("synthetic-operation-lost", state["audit"][1]["operation_id"])
                 self.assertNotIn(issued["token"], json.dumps(state))
                 process.terminate(); process.wait(timeout=5)
                 env["SSO_SERVICE_GRANTS_STATE_MAX_BYTES"] = str((root / "grants.json").stat().st_size + 300)

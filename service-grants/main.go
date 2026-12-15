@@ -21,30 +21,33 @@ const audience = "https://agent.bezrabotnyi.com"
 const path = "/api/rag/qdrant-ready"
 
 type grant struct {
-	ID      string `json:"id"`
-	Subject string `json:"subject"`
-	Hash    string `json:"hash"`
-	Revoked bool   `json:"revoked"`
+	ID          string `json:"id"`
+	Subject     string `json:"subject"`
+	Hash        string `json:"hash"`
+	Revoked     bool   `json:"revoked"`
+	OperationID string `json:"operation_id,omitempty"`
 }
 type event struct {
-	Action  string `json:"action"`
-	GrantID string `json:"grant_id"`
-	Actor   string `json:"actor"`
-	At      int64  `json:"at"`
+	Action      string `json:"action"`
+	GrantID     string `json:"grant_id"`
+	Actor       string `json:"actor"`
+	At          int64  `json:"at"`
+	OperationID string `json:"operation_id,omitempty"`
 }
 type state struct {
 	Grants []grant `json:"grants"`
 	Audit  []event `json:"audit"`
 }
 type request struct {
-	Action   string `json:"action"`
-	Actor    string `json:"actor"`
-	Subject  string `json:"subject"`
-	GrantID  string `json:"grant_id"`
-	Token    string `json:"token"`
-	Audience string `json:"audience"`
-	Method   string `json:"method"`
-	Path     string `json:"path"`
+	Action      string `json:"action"`
+	Actor       string `json:"actor"`
+	Subject     string `json:"subject"`
+	GrantID     string `json:"grant_id"`
+	Token       string `json:"token"`
+	Audience    string `json:"audience"`
+	Method      string `json:"method"`
+	Path        string `json:"path"`
+	OperationID string `json:"operation_id"`
 }
 type response struct {
 	Status   int    `json:"status"`
@@ -55,10 +58,12 @@ type response struct {
 	Audience string `json:"audience,omitempty"`
 	Method   string `json:"method,omitempty"`
 	Path     string `json:"path,omitempty"`
+	Revoked  bool   `json:"revoked,omitempty"`
 }
 
 var subjectRE = regexp.MustCompile(`^service:[a-z0-9][a-z0-9._-]{0,63}$`)
 var actorRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+var operationRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 func decide(s state, r request, now int64, random []byte) (state, response, bool) {
 	switch r.Action {
@@ -66,19 +71,43 @@ func decide(s state, r request, now int64, random []byte) (state, response, bool
 		if !actorRE.MatchString(r.Actor) || !subjectRE.MatchString(r.Subject) || len(random) != 48 {
 			return s, response{Status: 400}, false
 		}
+		if r.OperationID != "" {
+			if !operationRE.MatchString(r.OperationID) {
+				return s, response{Status: 400}, false
+			}
+			for _, g := range s.Grants {
+				if g.OperationID == r.OperationID {
+					return s, response{Status: 409}, false
+				}
+			}
+		}
 		id, token := hex.EncodeToString(random[:16]), hex.EncodeToString(random[16:])
 		h := sha256.Sum256([]byte(token))
-		s.Grants = append(s.Grants, grant{ID: id, Subject: r.Subject, Hash: hex.EncodeToString(h[:])})
-		s.Audit = append(s.Audit, event{Action: "issue", GrantID: id, Actor: r.Actor, At: now})
+		s.Grants = append(s.Grants, grant{ID: id, Subject: r.Subject, Hash: hex.EncodeToString(h[:]), OperationID: r.OperationID})
+		s.Audit = append(s.Audit, event{Action: "issue", GrantID: id, Actor: r.Actor, At: now, OperationID: r.OperationID})
 		return s, response{Status: 201, GrantID: id, Subject: r.Subject, Token: token}, true
+	case "reconcile":
+		if !actorRE.MatchString(r.Actor) || !operationRE.MatchString(r.OperationID) {
+			return s, response{Status: 400}, false
+		}
+		for _, g := range s.Grants {
+			if g.OperationID == r.OperationID {
+				s.Audit = append(s.Audit, event{Action: "reconcile", GrantID: g.ID, Actor: r.Actor, At: now, OperationID: g.OperationID})
+				return s, response{Status: 200, GrantID: g.ID, Subject: g.Subject, Revoked: g.Revoked}, true
+			}
+		}
+		return s, response{Status: 404}, false
 	case "revoke":
 		if !actorRE.MatchString(r.Actor) || r.GrantID == "" {
 			return s, response{Status: 400}, false
 		}
 		for i := range s.Grants {
+			if s.Grants[i].ID == r.GrantID && s.Grants[i].Revoked {
+				return s, response{Status: 200}, false
+			}
 			if s.Grants[i].ID == r.GrantID && !s.Grants[i].Revoked {
 				s.Grants[i].Revoked = true
-				s.Audit = append(s.Audit, event{Action: "revoke", GrantID: r.GrantID, Actor: r.Actor, At: now})
+				s.Audit = append(s.Audit, event{Action: "revoke", GrantID: r.GrantID, Actor: r.Actor, At: now, OperationID: s.Grants[i].OperationID})
 				return s, response{Status: 200}, true
 			}
 		}

@@ -1412,7 +1412,7 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path in ("/service-grants/verify", "/service-grants/issue", "/service-grants/revoke", "/service-grants/rotate-audit"):
+        if parsed.path in ("/service-grants/verify", "/service-grants/issue", "/service-grants/revoke", "/service-grants/rotate-audit", "/service-grants/reconcile"):
             action = parsed.path.rsplit("/", 1)[-1]
             if action == "verify" and self.client_address[0] not in SERVICE_GRANT_TRUSTED_PEERS:
                 self._send_json(403, {"error": "untrusted verifier"})
@@ -1440,8 +1440,9 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
                     return
                 if not self._require_passkey_write():
                     return
-                expected = {"subject", "approve"} if action == "issue" else ({"approve"} if action == "rotate-audit" else {"grant_id", "approve"})
-                if set(data) != expected or data.get("approve") is not True:
+                expected = {"subject", "approve"} if action == "issue" else ({"approve"} if action == "rotate-audit" else ({"operation_id", "approve"} if action == "reconcile" else {"grant_id", "approve"}))
+                valid_keys = set(data) == expected or (action == "issue" and set(data) == expected | {"operation_id"})
+                if not valid_keys or data.get("approve") is not True:
                     self._send_json(400, {"error": "explicit approval required"})
                     return
                 request = {"action": action, "actor": actor, **{k: v for k, v in data.items() if k != "approve"}}
@@ -1454,7 +1455,7 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
                                             capture_output=True, timeout=5, check=True)
                     reply = json.loads(result.stdout)
                     status = reply.pop("status")
-                    if status not in (200, 201, 400, 401, 403, 404, 503):
+                    if status not in (200, 201, 400, 401, 403, 404, 409, 503):
                         raise ValueError("invalid grant status")
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError):
                     self._send_json(503, {"error": "service grants unavailable"})
