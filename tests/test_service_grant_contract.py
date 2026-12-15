@@ -1,5 +1,7 @@
 """Black-box contract for the proposed SSO service-grant verification boundary."""
 import http.client
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -23,6 +25,7 @@ class ServiceGrantContract(unittest.TestCase):
             password_hash = subprocess.check_output(["openssl", "passwd", "-apr1", "-salt", "fixtures", "synthetic-password"], text=True).strip()
             (root / "users").write_text("owner:" + password_hash + "\n")
             (root / "secret").write_text("isolated-fixture-secret-only")
+            (root / "receipt-key").write_bytes(b"synthetic-receipt-key-for-test-only-32bytes")
             (root / "sites.json").write_text("[]")
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
@@ -39,6 +42,7 @@ class ServiceGrantContract(unittest.TestCase):
                        SSO_SERVICE_GRANTS_STATE_MAX_BYTES="1048576",
                        SSO_SERVICE_GRANTS_TRUSTED_PEERS="127.0.0.1",
                        SSO_SERVICE_GRANTS_OWNER="owner")
+            env["SSO_SERVICE_GRANTS_RECEIPT_KEY_FILE"] = str(root / "receipt-key")
             process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")],
                                        cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
                                        stderr=subprocess.DEVNULL)
@@ -83,7 +87,9 @@ class ServiceGrantContract(unittest.TestCase):
                 lost_request = {"subject":"service:lost", "approve":True, "operation_id":"synthetic-operation-lost"}
                 status, _, body = call("POST", "/service-grants/issue", json.dumps(lost_request), owner_headers)
                 self.assertEqual(201, status)
-                lost_id = json.loads(body)["grant_id"]
+                lost_grant = json.loads(body)
+                lost_id = lost_grant["grant_id"]
+                self.assertEqual(401, call("POST", "/service-grants/verify", json.dumps({"audience":"https://agent.bezrabotnyi.com","method":"GET","path":"/api/rag/qdrant-ready"}), {"Authorization":"Bearer "+lost_grant["token"],"Content-Type":"application/json"})[0], 'grant must remain inactive until vault save is confirmed')
                 status, _, _ = call("POST", "/service-grants/issue", json.dumps(lost_request), owner_headers)
                 self.assertEqual(409, status)
                 self.assertEqual(409, call("POST", "/service-grants/issue", json.dumps({**lost_request, "subject":"service:other"}), owner_headers)[0])
@@ -103,6 +109,24 @@ class ServiceGrantContract(unittest.TestCase):
                 self.assertEqual(409, call("POST", "/service-grants/issue", json.dumps(lost_request), owner_headers)[0])
                 status, _, body = call("POST", "/service-grants/reconcile", json.dumps({"operation_id":"synthetic-operation-lost", "approve":True}), owner_headers)
                 self.assertEqual(200, status); self.assertTrue(json.loads(body)["revoked"])
+                self.assertEqual(400, call("POST", "/service-grants/activate", json.dumps({"operation_id":"synthetic-operation-lost", "approve":True}), owner_headers)[0])
+                status, _, body = call("POST", "/service-grants/issue", json.dumps({"subject":"service:staged","approve":True,"operation_id":"synthetic-activation"}), owner_headers)
+                self.assertEqual(201,status); staged=json.loads(body)
+                staged_scope={"audience":"https://agent.bezrabotnyi.com","method":"GET","path":"/api/rag/qdrant-ready"}
+                staged_auth={"Authorization":"Bearer "+staged['token'],"Content-Type":"application/json"}
+                self.assertEqual(401,call("POST","/service-grants/verify",json.dumps(staged_scope),staged_auth)[0])
+                self.assertEqual(400,call("POST","/service-grants/activate",json.dumps({"operation_id":"synthetic-activation","approve":True}),owner_headers)[0], 'owner approval alone is not proof of durable vault save')
+                self.assertEqual(401,call("POST","/service-grants/verify",json.dumps(staged_scope),staged_auth)[0])
+                commitment=hashlib.sha256(staged['token'].encode()).hexdigest()
+                payload=f"synthetic-activation|{staged['grant_id']}|herder-readiness.fixture|{commitment}".encode()
+                receipt=payload.hex()+'.'+hmac.new((root/'receipt-key').read_bytes(),payload,hashlib.sha256).hexdigest()
+                activation={"operation_id":"synthetic-activation","vault_name":"herder-readiness.fixture","receipt":receipt,"approve":True}
+                self.assertEqual(403,call("POST","/service-grants/activate",json.dumps({**activation,"vault_name":"herder-readiness.wrong"}),owner_headers)[0])
+                self.assertEqual(403,call("POST","/service-grants/activate",json.dumps({**activation,"receipt":receipt[:-1]+'0'}),owner_headers)[0])
+                self.assertEqual(200,call("POST","/service-grants/activate",json.dumps(activation),owner_headers)[0])
+                self.assertEqual(409,call("POST","/service-grants/activate",json.dumps(activation),owner_headers)[0])
+                self.assertEqual(200,call("POST","/service-grants/verify",json.dumps(staged_scope),staged_auth)[0])
+                self.assertEqual(200,call("POST","/service-grants/revoke",json.dumps({"grant_id":staged['grant_id'],"approve":True}),owner_headers)[0])
                 self.assertEqual(403, call("POST", "/service-grants/issue", json.dumps({"subject":"service:test", "approve":True}), {"Content-Type":"application/json"})[0])
                 no_csrf = {k:v for k,v in owner_headers.items() if k != "X-CSRF-Token"}
                 self.assertEqual(403, call("POST", "/service-grants/issue", json.dumps({"subject":"service:test", "approve":True}), no_csrf)[0])
@@ -156,7 +180,7 @@ class ServiceGrantContract(unittest.TestCase):
                     self.fail("isolated SSO did not restart after revocation")
                 self.assertEqual(204, call("GET", "/check", headers={"Cookie":owner})[0])
                 state = json.loads((root / "grants.json").read_text())
-                self.assertEqual(["issue", "reconcile", "revoke", "reconcile", "issue", "issue", "revoke"], [e["action"] for e in state["audit"]])
+                self.assertEqual(["issue", "reconcile", "revoke", "reconcile", "issue", "activate", "revoke", "issue", "issue", "revoke"], [e["action"] for e in state["audit"]])
                 self.assertEqual("synthetic-operation-lost", state["audit"][0]["operation_id"])
                 self.assertEqual("synthetic-operation-lost", state["audit"][1]["operation_id"])
                 self.assertNotIn(issued["token"], json.dumps(state))

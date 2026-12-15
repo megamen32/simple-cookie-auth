@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -26,6 +28,7 @@ type grant struct {
 	Hash        string `json:"hash"`
 	Revoked     bool   `json:"revoked"`
 	OperationID string `json:"operation_id,omitempty"`
+	Pending     bool   `json:"pending,omitempty"`
 }
 type event struct {
 	Action      string `json:"action"`
@@ -48,6 +51,8 @@ type request struct {
 	Method      string `json:"method"`
 	Path        string `json:"path"`
 	OperationID string `json:"operation_id"`
+	Receipt     string `json:"receipt"`
+	VaultName   string `json:"vault_name"`
 }
 type response struct {
 	Status   int    `json:"status"`
@@ -65,7 +70,7 @@ var subjectRE = regexp.MustCompile(`^service:[a-z0-9][a-z0-9._-]{0,63}$`)
 var actorRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 var operationRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
-func decide(s state, r request, now int64, random []byte) (state, response, bool) {
+func decide(s state, r request, now int64, random []byte, receiptValid bool) (state, response, bool) {
 	switch r.Action {
 	case "issue":
 		if !actorRE.MatchString(r.Actor) || !subjectRE.MatchString(r.Subject) || len(random) != 48 {
@@ -83,9 +88,25 @@ func decide(s state, r request, now int64, random []byte) (state, response, bool
 		}
 		id, token := hex.EncodeToString(random[:16]), hex.EncodeToString(random[16:])
 		h := sha256.Sum256([]byte(token))
-		s.Grants = append(s.Grants, grant{ID: id, Subject: r.Subject, Hash: hex.EncodeToString(h[:]), OperationID: r.OperationID})
+		s.Grants = append(s.Grants, grant{ID: id, Subject: r.Subject, Hash: hex.EncodeToString(h[:]), OperationID: r.OperationID, Pending: r.OperationID != ""})
 		s.Audit = append(s.Audit, event{Action: "issue", GrantID: id, Actor: r.Actor, At: now, OperationID: r.OperationID})
 		return s, response{Status: 201, GrantID: id, Subject: r.Subject, Token: token}, true
+	case "activate":
+		if !receiptValid {
+			return s, response{Status: 403}, false
+		}
+		for i := range s.Grants {
+			g := &s.Grants[i]
+			if g.OperationID == r.OperationID && !g.Revoked {
+				if !g.Pending {
+					return s, response{Status: 409}, false
+				}
+				g.Pending = false
+				s.Audit = append(s.Audit, event{Action: "activate", GrantID: g.ID, Actor: r.Actor, At: now, OperationID: g.OperationID})
+				return s, response{Status: 200}, true
+			}
+		}
+		return s, response{Status: 404}, false
 	case "reconcile":
 		if !actorRE.MatchString(r.Actor) || !operationRE.MatchString(r.OperationID) {
 			return s, response{Status: 400}, false
@@ -119,7 +140,7 @@ func decide(s state, r request, now int64, random []byte) (state, response, bool
 		h := sha256.Sum256([]byte(r.Token))
 		for _, g := range s.Grants {
 			b, err := hex.DecodeString(g.Hash)
-			if err == nil && subtle.ConstantTimeCompare(h[:], b) == 1 && !g.Revoked {
+			if err == nil && subtle.ConstantTimeCompare(h[:], b) == 1 && !g.Revoked && !g.Pending {
 				if r.Audience != audience || r.Method != "GET" || r.Path != path {
 					return s, response{Status: 403}, false
 				}
@@ -194,7 +215,26 @@ func run(filename string, r request) (response, error) {
 			return response{}, err
 		}
 	}
-	next, result, changed := decide(s, r, time.Now().Unix(), random)
+	receiptValid := false
+	if r.Action == "activate" && actorRE.MatchString(r.Actor) && operationRE.MatchString(r.OperationID) && strings.HasPrefix(r.VaultName, "herder-readiness.") {
+		key, e := os.ReadFile(os.Getenv("SSO_SERVICE_GRANTS_RECEIPT_KEY_FILE"))
+		parts := strings.Split(r.Receipt, ".")
+		if e == nil && len(key) >= 32 && len(parts) == 2 {
+			raw, e1 := hex.DecodeString(parts[0])
+			sig, e2 := hex.DecodeString(parts[1])
+			mac := hmac.New(sha256.New, key)
+			mac.Write(raw)
+			fields := strings.Split(string(raw), "|")
+			if e1 == nil && e2 == nil && hmac.Equal(sig, mac.Sum(nil)) && len(fields) == 4 {
+				for _, g := range s.Grants {
+					if g.OperationID == r.OperationID && fields[0] == g.OperationID && fields[1] == g.ID && fields[2] == r.VaultName && fields[3] == g.Hash {
+						receiptValid = true
+					}
+				}
+			}
+		}
+	}
+	next, result, changed := decide(s, r, time.Now().Unix(), random, receiptValid)
 	if r.Action == "verify" && result.Allowed {
 		limit, err := strconv.ParseInt(os.Getenv("SSO_SERVICE_GRANTS_AUDIT_MAX_BYTES"), 10, 64)
 		if err != nil || limit <= 0 {

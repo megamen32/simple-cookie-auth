@@ -1412,7 +1412,7 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path in ("/service-grants/verify", "/service-grants/issue", "/service-grants/revoke", "/service-grants/rotate-audit", "/service-grants/reconcile"):
+        if parsed.path in ("/service-grants/verify", "/service-grants/issue", "/service-grants/revoke", "/service-grants/rotate-audit", "/service-grants/reconcile", "/service-grants/activate"):
             action = parsed.path.rsplit("/", 1)[-1]
             if action == "verify" and self.client_address[0] not in SERVICE_GRANT_TRUSTED_PEERS:
                 self._send_json(403, {"error": "untrusted verifier"})
@@ -1440,7 +1440,8 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
                     return
                 if not self._require_passkey_write():
                     return
-                expected = {"subject", "approve"} if action == "issue" else ({"approve"} if action == "rotate-audit" else ({"operation_id", "approve"} if action == "reconcile" else {"grant_id", "approve"}))
+                expected = {"subject", "approve"} if action == "issue" else ({"approve"} if action == "rotate-audit" else ({"operation_id", "approve"} if action in ("reconcile", "activate") else {"grant_id", "approve"}))
+                if action == "activate": expected = expected | {"receipt", "vault_name"}
                 valid_keys = set(data) == expected or (action == "issue" and set(data) == expected | {"operation_id"})
                 if not valid_keys or data.get("approve") is not True:
                     self._send_json(400, {"error": "explicit approval required"})
