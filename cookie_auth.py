@@ -1440,9 +1440,9 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
                     return
                 if not self._require_passkey_write():
                     return
-                expected = {"subject", "approve"} if action == "issue" else ({"approve"} if action == "rotate-audit" else ({"operation_id", "approve"} if action in ("reconcile", "activate") else {"grant_id", "approve"}))
+                expected = {"subject", "approve", "operation_id"} if action == "issue" else ({"approve"} if action == "rotate-audit" else ({"operation_id", "approve"} if action in ("reconcile", "activate") else {"grant_id", "approve"}))
                 if action == "activate": expected = expected | {"receipt", "vault_name"}
-                valid_keys = set(data) == expected or (action == "issue" and set(data) == expected | {"operation_id"})
+                valid_keys = set(data) == expected
                 if not valid_keys or data.get("approve") is not True:
                     self._send_json(400, {"error": "explicit approval required"})
                     return

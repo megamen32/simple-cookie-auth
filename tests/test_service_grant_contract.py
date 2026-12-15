@@ -43,9 +43,10 @@ class ServiceGrantContract(unittest.TestCase):
                        SSO_SERVICE_GRANTS_TRUSTED_PEERS="127.0.0.1",
                        SSO_SERVICE_GRANTS_OWNER="owner")
             env["SSO_SERVICE_GRANTS_RECEIPT_KEY_FILE"] = str(root / "receipt-key")
+            output = open(root / "server.log", "ab")   # no credential may reach the captured server output
             process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")],
-                                       cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL)
+                                       cwd=ROOT, env=env, stdout=output,
+                                       stderr=output)
             try:
                 for _ in range(100):
                     try:
@@ -84,6 +85,7 @@ class ServiceGrantContract(unittest.TestCase):
                 csrf_name = re.search(rb'name="csrf_cookie_name" value="([^"]+)"', body).group(1).decode()
                 csrf_cookie = next(v.split(";", 1)[0] for k,v in headers if k.lower()=="set-cookie" and v.startswith(csrf_name+"="))
                 owner_headers = {"Cookie":owner+"; "+csrf_cookie, "Origin":"https://auth.bezrabotnyi.com", "Content-Type":"application/json", "X-CSRF-Cookie-Name":csrf_name, "X-CSRF-Token":csrf}
+                self.assertEqual(400, call("POST", "/service-grants/issue", json.dumps({"subject":"service:untracked", "approve":True}), owner_headers)[0])
                 lost_request = {"subject":"service:lost", "approve":True, "operation_id":"synthetic-operation-lost"}
                 status, _, body = call("POST", "/service-grants/issue", json.dumps(lost_request), owner_headers)
                 self.assertEqual(201, status)
@@ -94,7 +96,7 @@ class ServiceGrantContract(unittest.TestCase):
                 self.assertEqual(409, status)
                 self.assertEqual(409, call("POST", "/service-grants/issue", json.dumps({**lost_request, "subject":"service:other"}), owner_headers)[0])
                 process.terminate(); process.wait(timeout=5)
-                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=output, stderr=output)
                 for _ in range(100):
                     try:
                         status, _, body = call("POST", "/service-grants/reconcile", json.dumps({"operation_id":"synthetic-operation-lost", "approve":True}), owner_headers)
@@ -132,10 +134,14 @@ class ServiceGrantContract(unittest.TestCase):
                 self.assertEqual(403, call("POST", "/service-grants/issue", json.dumps({"subject":"service:test", "approve":True}), no_csrf)[0])
                 status, _, _ = call("POST", "/service-grants/issue", json.dumps({"subject":"service:test", "approve":False}), owner_headers)
                 self.assertEqual(400, status)
-                status, _, body = call("POST", "/service-grants/issue", json.dumps({"subject":"service:test", "approve":True}), owner_headers)
+                status, _, body = call("POST", "/service-grants/issue", json.dumps({"subject":"service:test", "approve":True,"operation_id":"op-test"}), owner_headers)
                 self.assertEqual(201, status); issued = json.loads(body)
-                status, _, body = call("POST", "/service-grants/issue", json.dumps({"subject":"service:second", "approve":True}), owner_headers)
+                status, _, body = call("POST", "/service-grants/issue", json.dumps({"subject":"service:second", "approve":True,"operation_id":"op-second"}), owner_headers)
                 self.assertEqual(201, status); second = json.loads(body)
+                for grant, operation in ((issued, 'op-test'), (second, 'op-second')):
+                    payload=f"{operation}|{grant['grant_id']}|herder-readiness.fixture|{hashlib.sha256(grant['token'].encode()).hexdigest()}".encode()
+                    proof=payload.hex()+'.'+hmac.new((root/'receipt-key').read_bytes(),payload,hashlib.sha256).hexdigest()
+                    self.assertEqual(200,call("POST","/service-grants/activate",json.dumps({"operation_id":operation,"vault_name":"herder-readiness.fixture","receipt":proof,"approve":True}),owner_headers)[0])
                 scope = {"audience":"https://agent.bezrabotnyi.com", "method":"GET", "path":"/api/rag/qdrant-ready"}
                 auth = {"Authorization":"Bearer "+issued["token"], "Content-Type":"application/json"}
                 status, _, body = call("POST", "/service-grants/verify", json.dumps(scope), auth)
@@ -155,7 +161,7 @@ class ServiceGrantContract(unittest.TestCase):
                 payload = json.dumps(scope).encode(); c.putheader("Content-Length", str(len(payload))); c.endheaders(payload)
                 r = c.getresponse(); self.assertEqual(400, r.status); r.read(); c.close()
                 process.terminate(); process.wait(timeout=5)
-                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=output, stderr=output)
                 for _ in range(100):
                     try:
                         self.assertEqual(200, call("POST", "/service-grants/verify", json.dumps(scope), auth)[0]); break
@@ -170,7 +176,7 @@ class ServiceGrantContract(unittest.TestCase):
                 self.assertTrue((root / "grants.json.audit.1").exists())
                 self.assertEqual(200, call("POST", "/service-grants/verify", json.dumps(scope), {**auth, "Authorization":"Bearer "+second["token"]})[0])
                 process.terminate(); process.wait(timeout=5)
-                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=output, stderr=output)
                 for _ in range(100):
                     try:
                         self.assertEqual(401, call("POST", "/service-grants/verify", json.dumps(scope), auth)[0]); break
@@ -180,16 +186,16 @@ class ServiceGrantContract(unittest.TestCase):
                     self.fail("isolated SSO did not restart after revocation")
                 self.assertEqual(204, call("GET", "/check", headers={"Cookie":owner})[0])
                 state = json.loads((root / "grants.json").read_text())
-                self.assertEqual(["issue", "reconcile", "revoke", "reconcile", "issue", "activate", "revoke", "issue", "issue", "revoke"], [e["action"] for e in state["audit"]])
+                self.assertEqual(["issue", "reconcile", "revoke", "reconcile", "issue", "activate", "revoke", "issue", "issue", "activate", "activate", "revoke"], [e["action"] for e in state["audit"]])
                 self.assertEqual("synthetic-operation-lost", state["audit"][0]["operation_id"])
                 self.assertEqual("synthetic-operation-lost", state["audit"][1]["operation_id"])
                 self.assertNotIn(issued["token"], json.dumps(state))
                 process.terminate(); process.wait(timeout=5)
                 env["SSO_SERVICE_GRANTS_STATE_MAX_BYTES"] = str((root / "grants.json").stat().st_size + 300)
-                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=output, stderr=output)
                 for _ in range(100):
                     try:
-                        self.assertEqual(503, call("POST", "/service-grants/issue", json.dumps({"subject":"service:third", "approve":True}), owner_headers)[0]); break
+                        self.assertEqual(503, call("POST", "/service-grants/issue", json.dumps({"subject":"service:third", "approve":True,"operation_id":"op-third"}), owner_headers)[0]); break
                     except (ConnectionRefusedError, ConnectionResetError):
                         time.sleep(0.05)
                 else:
@@ -198,7 +204,7 @@ class ServiceGrantContract(unittest.TestCase):
                 self.assertEqual(401, call("POST", "/service-grants/verify", json.dumps(scope), {**auth, "Authorization":"Bearer "+second["token"]})[0])
                 process.terminate(); process.wait(timeout=5)
                 env["SSO_SERVICE_GRANTS_STATE_MAX_BYTES"] = "1"
-                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=output, stderr=output)
                 for _ in range(100):
                     try:
                         self.assertEqual(503, call("POST", "/service-grants/verify", json.dumps(scope), auth)[0]); break
@@ -208,7 +214,7 @@ class ServiceGrantContract(unittest.TestCase):
                     self.fail("isolated SSO did not restart with bounded state")
                 process.terminate(); process.wait(timeout=5)
                 env["SSO_SERVICE_GRANTS_STATE_MAX_BYTES"] = "1048576"
-                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=output, stderr=output)
                 for _ in range(100):
                     try:
                         c = http.client.HTTPConnection("127.0.0.1", port, timeout=1); c.request("GET", "/healthz"); c.getresponse().read(); c.close(); break
@@ -218,7 +224,7 @@ class ServiceGrantContract(unittest.TestCase):
                     f.truncate(1048576)
                 process.terminate(); process.wait(timeout=5)
                 env.pop("SSO_SERVICE_GRANTS_TRUSTED_PEERS", None)
-                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                process = subprocess.Popen(["python3", str(ROOT / "cookie_auth.py")], cwd=ROOT, env=env, stdout=output, stderr=output)
                 for _ in range(100):
                     try:
                         self.assertEqual(403, call("POST", "/service-grants/verify", json.dumps(scope), auth)[0]); break
@@ -226,9 +232,14 @@ class ServiceGrantContract(unittest.TestCase):
                         time.sleep(0.05)
                 else:
                     self.fail("isolated SSO did not restart without trusted peers")
+                captured = (root / "server.log").read_text()
+                self.assertIn("/service-grants/verify", captured, "the server output was not captured")
+                for secret in (issued["token"], staged["token"], second["token"], receipt, "synthetic-receipt-key-for-test-only-32bytes"):
+                    self.assertNotIn(secret, captured, "a credential reached the server output")
             finally:
                 process.terminate()
                 process.wait(timeout=5)
+                output.close()
 
 
 if __name__ == "__main__":

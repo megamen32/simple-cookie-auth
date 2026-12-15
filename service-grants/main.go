@@ -73,22 +73,18 @@ var operationRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 func decide(s state, r request, now int64, random []byte, receiptValid bool) (state, response, bool) {
 	switch r.Action {
 	case "issue":
-		if !actorRE.MatchString(r.Actor) || !subjectRE.MatchString(r.Subject) || len(random) != 48 {
+		// Every grant waits for a vault receipt before it can verify; nothing is issued active.
+		if !actorRE.MatchString(r.Actor) || !subjectRE.MatchString(r.Subject) || !operationRE.MatchString(r.OperationID) || len(random) != 48 {
 			return s, response{Status: 400}, false
 		}
-		if r.OperationID != "" {
-			if !operationRE.MatchString(r.OperationID) {
-				return s, response{Status: 400}, false
-			}
-			for _, g := range s.Grants {
-				if g.OperationID == r.OperationID {
-					return s, response{Status: 409}, false
-				}
+		for _, g := range s.Grants {
+			if g.OperationID == r.OperationID {
+				return s, response{Status: 409}, false
 			}
 		}
 		id, token := hex.EncodeToString(random[:16]), hex.EncodeToString(random[16:])
 		h := sha256.Sum256([]byte(token))
-		s.Grants = append(s.Grants, grant{ID: id, Subject: r.Subject, Hash: hex.EncodeToString(h[:]), OperationID: r.OperationID, Pending: r.OperationID != ""})
+		s.Grants = append(s.Grants, grant{ID: id, Subject: r.Subject, Hash: hex.EncodeToString(h[:]), OperationID: r.OperationID, Pending: true})
 		s.Audit = append(s.Audit, event{Action: "issue", GrantID: id, Actor: r.Actor, At: now, OperationID: r.OperationID})
 		return s, response{Status: 201, GrantID: id, Subject: r.Subject, Token: token}, true
 	case "activate":
