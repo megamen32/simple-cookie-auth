@@ -17,10 +17,16 @@ services:
       GPTADMIN_COOKIE_AUTH_PASSKEY_DB: /var/lib/gptadmin-cookie-auth/passkeys.sqlite3
       GPTADMIN_COOKIE_AUTH_ACCESS_DB: /var/lib/gptadmin-cookie-auth/access.sqlite3
       GPTADMIN_COOKIE_AUTH_SITE_CATALOG: /app/sites.json
+      SSO_SERVICE_GRANTS_OWNER: ${SSO_SERVICE_GRANTS_OWNER:?set SSO_SERVICE_GRANTS_OWNER}
+      SSO_SERVICE_GRANTS_TRUSTED_PEERS: ${SSO_SERVICE_GRANTS_TRUSTED_PEERS:?set SSO_SERVICE_GRANTS_TRUSTED_PEERS}
+      SSO_SERVICE_GRANTS_RECEIPT_KEY_FILE: /run/secrets/readiness_receipt_key
+      SSO_SERVICE_GRANTS_STATE_MAX_BYTES: ${SSO_SERVICE_GRANTS_STATE_MAX_BYTES:?set SSO_SERVICE_GRANTS_STATE_MAX_BYTES}
+      SSO_SERVICE_GRANTS_AUDIT_MAX_BYTES: ${SSO_SERVICE_GRANTS_AUDIT_MAX_BYTES:?set SSO_SERVICE_GRANTS_AUDIT_MAX_BYTES}
     volumes:
       - ${COOKIE_AUTH_HTPASSWD:?set COOKIE_AUTH_HTPASSWD}:/run/secrets/htpasswd:ro
       - ${COOKIE_AUTH_SECRET_FILE:?set COOKIE_AUTH_SECRET_FILE}:/run/secrets/cookie_secret:ro
       - passkeys:/var/lib/gptadmin-cookie-auth
+      - ${SSO_SERVICE_GRANTS_RECEIPT_KEY_HOST:?set SSO_SERVICE_GRANTS_RECEIPT_KEY_HOST}:/run/secrets/readiness_receipt_key:ro
 
 volumes:
   passkeys:
