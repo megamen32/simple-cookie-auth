@@ -936,9 +936,13 @@ if(loginForm)loginForm.addEventListener('submit',async e=>{{
     const response=await fetch(loginForm.action,{{method:'POST',credentials:'same-origin',
       headers:{{'Content-Type':'application/x-www-form-urlencoded','X-SSS-Login':'1'}},
       body:new URLSearchParams(new FormData(loginForm))}});
+    // A front-end rate limiter may respond with HTML rather than login JSON.
+    // Use only the actual HTTP outcome, never the submitted account or body.
+    if(response.status===429){{status.textContent='Слишком много попыток. Попробуйте позже';return;}}
+    if(response.status===401){{status.textContent='Неверный логин или пароль';return;}}
     const result=await response.json();
     if(!response.ok||!result.ok||typeof result.redirect!=='string'){{
-      status.textContent=response.status===401?'Неверный логин или пароль.':'Не удалось выполнить вход. Обновите страницу.';
+      status.textContent='Не удалось выполнить вход. Обновите страницу.';
       return;
     }}
     location.assign(redirectWithLoginFragment(result.redirect));
