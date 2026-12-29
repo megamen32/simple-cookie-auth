@@ -82,22 +82,35 @@ jobs:
           docker save --output "$archive" "$image"
           image_id="$(docker image inspect --format '{{.Id}}' "$image")"
           platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")"
-          python3 - "$archive" "$image_id" "$SOURCE_SHA" <<'PY'
+          # Docker's containerd store may report a manifest/index ID instead
+          # of the config digest. Verify the archive config independently.
+          config_digest="$(python3 - "$archive" "$image_id" "$SOURCE_SHA" "$platform" <<'PY'
           import hashlib
           import json
+          import re
           import sys
           import tarfile
 
-          archive, image_id, source_sha = sys.argv[1:]
+          archive, image_id, source_sha, platform = sys.argv[1:]
+          assert re.fullmatch(r"sha256:[a-f0-9]{64}", image_id)
           with tarfile.open(archive, "r") as saved:
+              assert saved.getmember("manifest.json").isfile()
               manifest = json.load(saved.extractfile("manifest.json"))
               assert len(manifest) == 1
-              config = saved.extractfile(manifest[0]["Config"]).read()
-              assert "sha256:" + hashlib.sha256(config).hexdigest() == image_id
-              assert json.loads(config)["config"]["Labels"]["org.opencontainers.image.revision"] == source_sha
+              assert manifest[0]["RepoTags"] == [f"simple-cookie-auth:sha-{source_sha}"]
+              config_name = manifest[0]["Config"]
+              assert saved.getmember(config_name).isfile()
+              raw_config = saved.extractfile(config_name).read()
+              config_sha = hashlib.sha256(raw_config).hexdigest()
+              assert config_name in (f"{config_sha}.json", f"blobs/sha256/{config_sha}")
+              config = json.loads(raw_config)
+              assert config["config"]["Labels"]["org.opencontainers.image.revision"] == source_sha
+              assert f'{config["os"]}/{config["architecture"]}' == platform
+              print("sha256:" + config_sha)
           PY
-          printf 'source_revision=%s\nimage_config_digest=%s\nplatform=%s\n' \
-            "$SOURCE_SHA" "$image_id" "$platform" > "$out/PROVENANCE"
+          )"
+          printf 'source_revision=%s\nimage_config_digest=%s\ndocker_image_id=%s\nplatform=%s\n' \
+            "$SOURCE_SHA" "$config_digest" "$image_id" "$platform" > "$out/PROVENANCE"
           (cd "$out" && sha256sum "$(basename "$archive")" > SHA256SUMS && sha256sum -c SHA256SUMS)
 
       - name: Retain archive and provenance (no registry publication)
