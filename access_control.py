@@ -34,8 +34,13 @@ def valid_username(username: str) -> bool:
     return bool(USERNAME_RE.fullmatch(username))
 
 
-def connect(path: str | Path) -> sqlite3.Connection:
-    db = sqlite3.connect(str(path), timeout=5)
+def connect(path: str | Path, *, existing_mode: str | None = None) -> sqlite3.Connection:
+    if existing_mode is None:
+        db = sqlite3.connect(str(path), timeout=5)
+    else:
+        if existing_mode not in ("ro", "rw"):
+            raise ValueError("Invalid database open mode.")
+        db = sqlite3.connect(Path(path).absolute().as_uri() + "?mode=" + existing_mode, uri=True, timeout=5)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA busy_timeout = 5000")
     db.execute("PRAGMA foreign_keys = ON")
@@ -314,6 +319,34 @@ class ManagedPasswordError(ValueError):
     """Safe constant validation error for the local administrator."""
 
 
+def _managed_db_path(path: str | Path) -> Path:
+    target = Path(path)
+    if target.is_symlink() or not target.is_file():
+        raise ManagedPasswordError("The managed account database must already exist.")
+    return target
+
+
+def read_password_hint(path: str | Path, username: str) -> str | None:
+    """Read the single named managed account's user-authored hint, not credentials."""
+    if not valid_username(username):
+        raise ManagedPasswordError("Invalid username.")
+    with connect(_managed_db_path(path), existing_mode="ro") as db:
+        account = db.execute(
+            "SELECT username FROM users WHERE username=? AND status='active' AND legacy=0",
+            (username,),
+        ).fetchone()
+        if not account:
+            raise ManagedPasswordError("The account is not an active managed user.")
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_password_hints'"
+        ).fetchone():
+            return None
+        row = db.execute(
+            "SELECT hint FROM user_password_hints WHERE username=?", (account["username"],)
+        ).fetchone()
+        return row["hint"] if row else None
+
+
 def change_managed_password(path: str | Path, username: str, password: str, hint: str = "") -> None:
     """Rotate an active managed account without changing status, role or access."""
     if not valid_username(username) or not 12 <= len(password) <= 1024:
@@ -322,11 +355,9 @@ def change_managed_password(path: str | Path, username: str, password: str, hint
         raise ManagedPasswordError("Invalid password hint.")
     if unicodedata.normalize("NFKC", password).casefold() in unicodedata.normalize("NFKC", hint).casefold():
         raise ManagedPasswordError("Invalid password hint.")
-    target = Path(path)
-    if target.is_symlink() or not target.is_file():
-        raise ManagedPasswordError("The managed account database must already exist.")
+    target = _managed_db_path(path)
     salt, digest = password_digest(password)
-    with connect(target) as db:
+    with connect(target, existing_mode="rw") as db:
         db.execute("BEGIN IMMEDIATE")
         changed = db.execute(
             "UPDATE users SET password_salt=?,password_hash=? WHERE username=? "
@@ -356,6 +387,9 @@ def main(argv: list[str] | None = None) -> int:
     change = commands.add_parser("change-password", help="Change an active managed user password")
     change.add_argument("--database", required=True, type=Path, help="Existing managed account database")
     change.add_argument("username")
+    show = commands.add_parser("show-password-hint", help="Show the named managed user's existing hint")
+    show.add_argument("--database", required=True, type=Path, help="Existing managed account database")
+    show.add_argument("username")
     args = parser.parse_args(argv)
     if not hasattr(os, "geteuid") or os.geteuid() != 0:
         print("Administrator privileges are required.", file=sys.stderr)
@@ -364,6 +398,10 @@ def main(argv: list[str] | None = None) -> int:
         print("An interactive terminal is required.", file=sys.stderr)
         return 1
     try:
+        if args.command == "show-password-hint":
+            hint = read_password_hint(args.database, args.username)
+            print(hint if hint is not None else "No password hint.")
+            return 0
         # Never accept a password as a command argument or fall back to echoed input.
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
@@ -378,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 1
     except (ValueError, EOFError, KeyboardInterrupt, getpass.GetPassWarning, OSError, sqlite3.Error):
-        print("Password change failed.", file=sys.stderr)
+        print("Managed account operation failed.", file=sys.stderr)
         return 1
     print("Password changed.")
     return 0

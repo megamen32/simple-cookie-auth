@@ -127,6 +127,44 @@ class ManagedPasswordTests(unittest.TestCase):
                     read.assert_not_called()
                 visitor._send_html.assert_not_called()
 
+    def test_cli_shows_only_named_hint_to_local_administrator(self):
+        access_control.change_managed_password(self.db, "managed", self.new, "my authored cue")
+        arguments = ["show-password-hint", "--database", str(self.db), "managed"]
+        for uid, tty in ((1000, True), (0, False)):
+            output = io.StringIO()
+            with patch.object(access_control.os, "geteuid", return_value=uid), \
+                    patch.object(access_control.sys.stdin, "isatty", return_value=tty), \
+                    patch.object(access_control, "read_password_hint") as read, \
+                    contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                self.assertNotEqual(access_control.main(arguments), 0)
+                read.assert_not_called()
+            self.assertNotIn("my authored cue", output.getvalue())
+
+        output = io.StringIO()
+        with patch.object(access_control.os, "geteuid", return_value=0), \
+                patch.object(access_control.sys.stdin, "isatty", return_value=True), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            self.assertEqual(access_control.main(arguments), 0)
+        self.assertEqual(output.getvalue(), "my authored cue\n")
+        self.assertNotIn(self.new, output.getvalue())
+        access_control.update_user(self.db, "managed", [self.site], "disabled")
+        with self.assertRaises(ValueError):
+            access_control.read_password_hint(self.db, "managed")
+
+    def test_vanished_database_is_not_recreated_at_sqlite_open(self):
+        import sqlite3
+
+        original_digest = access_control.password_digest
+
+        def remove_database_after_validation(password):
+            self.db.unlink()
+            return original_digest(password)
+
+        with patch.object(access_control, "password_digest", side_effect=remove_database_after_validation):
+            with self.assertRaises(sqlite3.OperationalError):
+                access_control.change_managed_password(self.db, "managed", self.new)
+        self.assertFalse(self.db.exists())
+
     def test_password_change_fences_prior_passkey_generation_but_not_existing_cookie(self):
         import cookie_auth
         import passkeys
