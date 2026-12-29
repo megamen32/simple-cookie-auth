@@ -126,3 +126,18 @@ class ManagedPasswordTests(unittest.TestCase):
                     visitor._admin_page()
                     read.assert_not_called()
                 visitor._send_html.assert_not_called()
+
+    def test_password_change_fences_prior_passkey_generation_but_not_existing_cookie(self):
+        import cookie_auth
+        import passkeys
+
+        signing_secret = b"synthetic-only-signing-secret"
+        old_hash = access_control.managed_password_hashes(self.db)["managed"]
+        old_generation = passkeys.account_generation(signing_secret, "managed", old_hash)
+        with patch.object(cookie_auth, "read_secret", return_value=signing_secret):
+            cookie = cookie_auth.make_token("managed")
+            access_control.change_managed_password(self.db, "managed", self.new)
+            new_hash = access_control.managed_password_hashes(self.db)["managed"]
+            new_generation = passkeys.account_generation(signing_secret, "managed", new_hash)
+            self.assertNotEqual(old_generation, new_generation)
+            self.assertEqual(cookie_auth.check_token(cookie), "managed")
