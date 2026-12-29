@@ -409,6 +409,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         sites = access_control.list_sites(ACCESS_DB)
         users = access_control.list_users(ACCESS_DB)
+        password_hints = access_control.list_password_hints(ACCESS_DB)
         managed_users = [account for account in users if not account["is_admin"]]
         active_count = sum(account["status"] == "active" for account in managed_users)
         pending_count = sum(account["status"] == "pending" for account in managed_users)
@@ -447,6 +448,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             name = html.escape(raw_name)
             login = html.escape(account["username"], quote=True)
             initial = html.escape(raw_name[:1].upper())
+            password_hint = password_hints.get(account["username"], "")
+            password_hint_html = (
+                '<p class="account-summary">Подсказка: ' + html.escape(password_hint) + '</p>'
+                if password_hint else ""
+            )
             if account["is_admin"]:
                 cards.append(
                     '<article class="account-card owner-card" data-account-card data-account-search="'
@@ -459,7 +465,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     + login
                     + '</p></div><span class="status-badge admin-badge">Суперадминистратор</span></div>'
                     '<div class="owner-note"><span class="owner-check">✓</span><span><strong>Полный доступ</strong>'
-                    '<small>Все сайты SSO и настройки доступа</small></span></div></article>'
+                    '<small>Все сайты SSO и настройки доступа</small></span></div>'
+                    + password_hint_html + '</article>'
                 )
                 continue
 
@@ -496,7 +503,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 + badge_class
                 + '">'
                 + badge_text
-                + '</span></div><div class="account-summary"><span class="grant-dot"></span><span>'
+                + '</span></div>'
+                + password_hint_html
+                + '<div class="account-summary"><span class="grant-dot"></span><span>'
                 + str(len(selected))
                 + " из "
                 + str(len(sites))
