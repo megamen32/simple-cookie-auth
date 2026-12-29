@@ -381,8 +381,13 @@ def change_managed_password(path: str | Path, username: str, password: str, hint
             db.execute("DELETE FROM user_password_hints WHERE username=?", (username,))
 
 
+class _PrivateArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "Invalid command arguments. Use --help.\n")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Manage existing SSO managed accounts locally.")
+    parser = _PrivateArgumentParser(description="Manage existing SSO managed accounts locally.")
     commands = parser.add_subparsers(dest="command", required=True)
     change = commands.add_parser("change-password", help="Change an active managed user password")
     change.add_argument("--database", required=True, type=Path, help="Existing managed account database")

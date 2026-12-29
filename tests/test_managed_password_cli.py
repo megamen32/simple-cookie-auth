@@ -83,6 +83,15 @@ class ManagedPasswordTests(unittest.TestCase):
             access_control.change_managed_password(missing, "managed", self.new)
         self.assertFalse(missing.exists())
 
+    def test_malformed_cli_arguments_do_not_echo_mistaken_secret(self):
+        mistaken = "synthetic-argument-mistaken-for-password"
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            with self.assertRaises(SystemExit) as failure:
+                access_control.main(["change-password", "--database", str(self.db), "managed", mistaken])
+        self.assertNotEqual(failure.exception.code, 0)
+        self.assertNotIn(mistaken, output.getvalue())
+
     def test_cli_interactive_confirmation_and_no_secret_output(self):
         arguments = ["change-password", "--database", str(self.db), "managed"]
         for prompts, expected in (((self.new, self.old), False),
