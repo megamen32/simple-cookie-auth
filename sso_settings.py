@@ -5,16 +5,18 @@ Decisions and HTML live here; cookie_auth.py keeps the HTTP and database effects
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import html
 import os
 import subprocess
-import time
 
 MIN_PASSWORD = 12
 MAX_PASSWORD = 1024
 # The spare node pulls the password file every minute; longer than this means it failed.
 SYNC_GRACE_SECONDS = 240
+# The owner's wall clock: the pod itself runs in UTC, and Moscow has no summer time.
+OWNER_CLOCK = datetime.timezone(datetime.timedelta(hours=3))
 
 REFUSALS = {
     "unknown": "Этот ключ не зарегистрирован на сервере. Войдите паролем и добавьте ключ заново.",
@@ -101,7 +103,7 @@ def sync_note(live_text: str, receipt_text: str, live_age: int) -> str:
     lines = receipt_text.split()
     if lines[:1] and lines[0] == hashlib.sha256(live_text.encode()).hexdigest():
         try:
-            when = " в " + time.strftime("%H:%M", time.localtime(int(lines[1])))
+            when = " в " + datetime.datetime.fromtimestamp(int(lines[1]), OWNER_CLOCK).strftime("%H:%M")
         except (ValueError, IndexError, OverflowError):
             when = ""
         return "Копия пароля на запасном узле (server-44 и Home Assistant) синхронизирована" + when + "."

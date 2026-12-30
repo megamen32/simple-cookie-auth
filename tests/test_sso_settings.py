@@ -9,6 +9,7 @@ import io
 import os
 import sys
 import tempfile
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -99,6 +100,15 @@ class SyncNoteTests(unittest.TestCase):
         note = sso_settings.sync_note(self.live, f"{self.digest} 1800000000\n", 90000)
         self.assertIn("синхронизирована в ", note)
         self.assertNotIn("НЕ", note)
+
+    def test_the_time_is_the_owners_clock_though_the_pod_runs_in_utc(self):
+        # 1798662141 is 23:22:21 in Moscow and 20:22:21 on the pod's UTC clock.
+        self.addCleanup(time.tzset)
+        self.addCleanup(os.environ.pop, "TZ", None)
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+        note = sso_settings.sync_note(self.live, f"{self.digest} 1798662141\n", 90000)
+        self.assertIn("синхронизирована в 23:22", note)
 
     def test_no_receipt_yet_means_updating_and_a_stopped_copy_is_named(self):
         self.assertIn("обновляется (около минуты)", sso_settings.sync_note(self.live, "", 30))
