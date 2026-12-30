@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Sets a new password for the shared sign-in (auth.bezrabotnyi.com).
+# Run on server-100: sso-passwd
+# The password is typed hidden and is never printed, logged or put in arguments.
+# Writes the live copy on server-88 and the source on server-44, which feeds the
+# spare copy on Home Assistant. If any step fails, the old password is put back.
+set -euo pipefail
+umask 077
+
+SSO_USER=roomhacker
+LIVE=roomhacker@192.168.2.75
+LIVE_FILE=/srv/local-hdd/cookie-auth-from44/etc/nginx/.htpasswd_router
+SRC=roomhacker@192.168.2.5
+SRC_FILE=/etc/nginx/.htpasswd_router
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=8)
+
+# Written in place on purpose: the pod mounts this very file.
+put() { printf '%s\n' "$3" | "${SSH[@]}" "$1" "sudo -n tee $2 >/dev/null"; }
+
+check() {
+    local pod
+    pod=$(sudo -n k3s kubectl -n stacks get pods --field-selector=status.phase=Running -o name | grep simple-cookie-auth | head -1)
+    printf '%s' "$1" | sudo -n k3s kubectl -n stacks exec -i "$pod" -- python -c \
+        "import sys; sys.path.insert(0, '/app'); import cookie_auth; sys.exit(0 if cookie_auth.verify_password('$SSO_USER', sys.stdin.read()) else 1)"
+}
+
+old_live=$("${SSH[@]}" "$LIVE" "sudo -n cat $LIVE_FILE")
+old_src=$("${SSH[@]}" "$SRC" "sudo -n cat $SRC_FILE")
+[[ $old_live == "$SSO_USER":* && $old_src == "$SSO_USER":* && $old_live != *$'\n'* && $old_src != *$'\n'* ]] || { echo "Файл пароля выглядит не так, как ожидалось (нужна одна строка $SSO_USER). Ничего не менял." >&2; exit 1; }
+
+# IFS= keeps the spaces the owner typed; a plain read would trim them off the hash.
+IFS= read -rsp "Новый пароль: " p1; echo
+IFS= read -rsp "Ещё раз: " p2; echo
+[[ $p1 == "$p2" ]] || { echo "Пароли не совпали. Ничего не менял." >&2; exit 1; }
+(( ${#p1} >= 8 )) || { echo "Нужно хотя бы 8 символов. Ничего не менял." >&2; exit 1; }
+
+hash=$(printf '%s\n' "$p1" | openssl passwd -apr1 -stdin)
+[[ $hash == '$apr1$'* ]] || { echo "Не получилось посчитать хеш. Ничего не менял." >&2; exit 1; }
+line="$SSO_USER:$hash"
+
+# Runs on every exit after the first write: a failed command, Ctrl-C, a closed terminal, a kill.
+changed=0
+undo() {
+    restored=1
+    put "$LIVE" "$LIVE_FILE" "$old_live" || restored=0
+    put "$SRC" "$SRC_FILE" "$old_src" || restored=0
+    "${SSH[@]}" "$SRC" "sudo -n systemctl start sso-access-sync.service" || restored=0
+    if ((restored)); then echo "Что-то не получилось, вернул старый пароль." >&2
+    else echo "Что-то не получилось, и вернуть старый пароль вышло не всё. Сверь файлы пароля на 88 и 44 руками." >&2; fi
+}
+finish() {
+    local status=$?
+    if ((changed)); then undo; ((restored)) || status=2; fi
+    exit "$status"
+}
+trap finish EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+changed=1
+put "$LIVE" "$LIVE_FILE" "$line"
+check "$p1"
+put "$SRC" "$SRC_FILE" "$line"
+# Returns only when the spare copy has been compared or replaced.
+"${SSH[@]}" "$SRC" "sudo -n systemctl start sso-access-sync.service"
+changed=0
+echo "Готово. Входи с новым паролем, логин $SSO_USER."
