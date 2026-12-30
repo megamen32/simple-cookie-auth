@@ -33,6 +33,7 @@ class PasskeyDeviceMetadataTests(unittest.TestCase):
             handler = object.__new__(cookie_auth.Handler)
             handler.current_user = lambda: None
             handler.headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)"}
+            handler.client_address = ("203.0.113.9", 40000)
             handler._passkey_failure = Mock()
             handler._send_json = Mock()
             module = SimpleNamespace(

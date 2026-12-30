@@ -58,19 +58,23 @@ globalThis.redirectWithLoginFragment=value=>value;
     def test_rate_limited_html_and_json_have_the_same_safe_message(self):
         for result in (self.run_submit(429, broken_json=True),
                        self.run_submit(429, {"error": "fixture"})):
-            self.assertEqual(result["message"], "Слишком много попыток. Попробуйте позже")
-            self.assertEqual(result["jsonCalls"], 0)
+            self.assertEqual(result["message"], "Слишком много попыток. Повторите через 15 мин. или войдите с ключом.")
             self.assertEqual(result["redirects"], [])
             self.assertFalse(result["disabled"])
 
+    def test_server_pause_names_its_own_wait(self):
+        result = self.run_submit(429, {"error": "too many attempts", "retry_after": 300})
+        self.assertEqual(result["message"], "Слишком много попыток. Повторите через 5 мин. или войдите с ключом.")
+        self.assertEqual(result["redirects"], [])
+
     def test_invalid_credentials_stay_generic(self):
-        result = self.run_submit(401, {"error": "fixture"})
-        self.assertEqual(result["message"], "Неверный логин или пароль")
+        result = self.run_submit(401, {"ok": False})
+        self.assertEqual(result["message"], "Неверный логин или пароль.")
         self.assertEqual(result["redirects"], [])
         self.assertFalse(result["disabled"])
 
     def test_other_error_is_not_mislabeled_as_rate_limited(self):
-        result = self.run_submit(503, {"error": "fixture"})
+        result = self.run_submit(503, broken_json=True)
         self.assertEqual(result["message"], "Не удалось выполнить вход. Обновите страницу.")
         self.assertEqual(result["redirects"], [])
         self.assertFalse(result["disabled"])

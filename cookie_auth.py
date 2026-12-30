@@ -17,6 +17,7 @@ from pathlib import Path
 from http import HTTPStatus
 
 import access_control
+import login_limit
 
 
 HOST = os.environ.get("GPTADMIN_COOKIE_AUTH_HOST", "127.0.0.1")
@@ -50,6 +51,11 @@ SERVICE_GRANT_CORE = os.environ.get("SSO_SERVICE_GRANTS_CORE", "/app/service-gra
 SERVICE_GRANT_OWNER = os.environ.get("SSO_SERVICE_GRANTS_OWNER", "")
 SERVICE_GRANT_TRUSTED_PEERS = frozenset(filter(None, os.environ.get("SSO_SERVICE_GRANTS_TRUSTED_PEERS", "").split(",")))
 SERVICE_GRANT_SLOTS = threading.BoundedSemaphore(4)
+LOGIN_PROXIES = frozenset(filter(None, os.environ.get(
+    "GPTADMIN_COOKIE_AUTH_LOGIN_PROXIES",
+    "192.168.2.100,192.168.2.1,192.168.2.5,192.168.2.75,192.168.2.101",
+).split(",")))
+LOGIN_ATTEMPTS = login_limit.AttemptStore()
 
 
 def read_site_catalog() -> list[str]:
@@ -219,6 +225,15 @@ def safe_rd(redirect: str) -> str:
     except ValueError:
         pass
     return DEFAULT_REDIRECT
+
+
+def requested_address(query: str) -> str:
+    """The rd of a login link. nginx sends it as typed, so an address that is not
+    escaped owns the rest of the query, its own "&" and "%" included."""
+    _, found, raw = ("&" + query).partition("&rd=")
+    if found and raw.startswith(("https://", "http://")):
+        return raw
+    return urllib.parse.parse_qs(query).get("rd", [""])[0]
 
 
 def passkeys_module():
@@ -840,7 +855,7 @@ if(copyButton)copyButton.addEventListener("click",async()=>{
         )
         self._send_html(body, csrf=csrf, nonce=nonce, csrf_cookie_name=csrf_name, status=status)
 
-    def _login_page(self, redirect: str, error: bool = False) -> None:
+    def _login_page(self, redirect: str, error: str = "") -> None:
         csrf = self._csrf_value()
         csrf_cookie_name = csrf_cookie_name_for_page()
         nonce = secrets.token_urlsafe(18)
@@ -849,7 +864,11 @@ if(copyButton)copyButton.addEventListener("click",async()=>{
         redirect_json = (
             json.dumps(redirect).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
         )
-        error_html = '<p class="err">Неверный логин или пароль</p>' if error else ""
+        error_text = (
+            "Слишком много попыток. Повторите через 15 минут или войдите с ключом."
+            if error == "wait" else "Неверный логин или пароль"
+        )
+        error_html = f'<p class="err">{error_text}</p>' if error else ""
         intro = "Войдите с ключом доступа или паролем." if enabled else "Войдите с паролем."
         passkey_html = (
             '<button type="button" class="passkey-login" id="passkey-login">'
@@ -936,13 +955,10 @@ if(loginForm)loginForm.addEventListener('submit',async e=>{{
     const response=await fetch(loginForm.action,{{method:'POST',credentials:'same-origin',
       headers:{{'Content-Type':'application/x-www-form-urlencoded','X-SSS-Login':'1'}},
       body:new URLSearchParams(new FormData(loginForm))}});
-    // A front-end rate limiter may respond with HTML rather than login JSON.
-    // Use only the actual HTTP outcome, never the submitted account or body.
-    if(response.status===429){{status.textContent='Слишком много попыток. Попробуйте позже';return;}}
-    if(response.status===401){{status.textContent='Неверный логин или пароль';return;}}
-    const result=await response.json();
+    // A front-end limiter may answer with HTML; the status alone names the pause.
+    let result={{}};try{{result=await response.json();}}catch(e){{}}
     if(!response.ok||!result.ok||typeof result.redirect!=='string'){{
-      status.textContent='Не удалось выполнить вход. Обновите страницу.';
+      status.textContent=response.status===401?'Неверный логин или пароль.':response.status===429?'Слишком много попыток. Повторите через '+Math.ceil((result.retry_after||900)/60)+' мин. или войдите с ключом.':'Не удалось выполнить вход. Обновите страницу.';
       return;
     }}
     location.assign(redirectWithLoginFragment(result.redirect));
@@ -988,6 +1004,7 @@ const addLink=document.querySelector('.access-link a');if(addLink)addLink.addEve
         headers:{{'Content-Type':'application/json','X-CSRF-Token':CSRF,'X-CSRF-Cookie-Name':CSRF_COOKIE_NAME}},
         body:JSON.stringify({{username:username.value,password:password.value,label:passkeyDeviceLabel(),logical_cores:passkeyLogicalCores()}})}});
       if(startResponse.status===401){{status.textContent='Неверный пароль';return;}}
+      if(startResponse.status===429){{status.textContent='Слишком много попыток. Повторите через 15 минут.';return;}}
       if(!startResponse.ok)throw new Error('Не удалось начать регистрацию ключа');
       const start=await startResponse.json();
       start.options.challenge=fromB64url(start.options.challenge);
@@ -1102,6 +1119,18 @@ const cancel=document.getElementById('cancel-revoke');if(cancel)cancel.addEventL
 const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEventListener('click',confirmRevoke);
 </script></body></html>'''
         self._send_html(page, csrf=csrf, nonce=nonce, csrf_cookie_name=csrf_cookie_name)
+
+    def _visitor(self) -> str:
+        return login_limit.visitor_address(
+            self.client_address[0], self.headers.get("X-Forwarded-For", ""), LOGIN_PROXIES
+        )
+
+    def _send_login_pause(self, wait: int) -> None:
+        print("[auth] password attempts paused for %s" % self._visitor(), flush=True)
+        self._send_json(
+            429, {"ok": False, "error": "too many attempts", "retry_after": wait},
+            headers=(("Retry-After", str(wait)),),
+        )
 
     def _passkey_failure(self, status: int = 400, *, clear_ceremony: bool = False) -> None:
         headers = (self._clear_ceremony_cookie(),) if clear_ceremony else ()
@@ -1230,11 +1259,18 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
             not username
             or username not in users
             or not isinstance(password, str)
-            or not verify_password(username, password)
             or not isinstance(label, str)
         ):
             self._passkey_failure(401)
             return
+        wait = LOGIN_ATTEMPTS.begin(self._visitor())
+        if wait:
+            self._send_login_pause(wait)
+            return
+        if not verify_password(username, password):
+            self._passkey_failure(401)
+            return
+        LOGIN_ATTEMPTS.succeed(self._visitor())
         label = " ".join(label.split())[:48] or "Passkey"
         if logical_cores is not None:
             suffix = f" · {logical_cores} ядер"
@@ -1354,11 +1390,18 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
             not username
             or username not in users
             or not isinstance(password, str)
-            or not verify_password(username, password)
             or not isinstance(credential_text, str)
         ):
             self._passkey_failure(401)
             return
+        wait = LOGIN_ATTEMPTS.begin(self._visitor())
+        if wait:
+            self._send_login_pause(wait)
+            return
+        if not verify_password(username, password):
+            self._passkey_failure(401)
+            return
+        LOGIN_ATTEMPTS.succeed(self._visitor())
         try:
             api, *_ = module.webauthn_api()
             credential_id = api.base64url_to_bytes(credential_text)
@@ -1417,8 +1460,8 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
             self.end_headers()
             return
         if path in ("/", "/login", "/auth/login"):
-            redirect = safe_rd(query.get("rd", [DEFAULT_REDIRECT])[0])
-            self._login_page(redirect, bool(query.get("err", [""])[0]))
+            redirect = safe_rd(requested_address(parsed.query))
+            self._login_page(redirect, query.get("err", [""])[0])
             return
         self.send_response(HTTPStatus.NOT_FOUND)
         self.end_headers()
@@ -1602,8 +1645,21 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         username = data.get("username", [""])[0].strip()
         password = data.get("password", [""])[0]
         redirect = safe_rd(data.get("rd", [DEFAULT_REDIRECT])[0])
+        wait = LOGIN_ATTEMPTS.begin(self._visitor())
+        if wait:
+            if ajax_login:
+                self._send_login_pause(wait)
+                return
+            print("[auth] password attempts paused for %s" % self._visitor(), flush=True)
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header(
+                "Location", "/login?err=wait&rd=" + urllib.parse.quote(redirect, safe="")
+            )
+            self.end_headers()
+            return
         verified_username = authenticate_password(username, password)
         if verified_username:
+            LOGIN_ATTEMPTS.succeed(self._visitor())
             session_cookie = (
                 f"{COOKIE_NAME}={make_token(verified_username)}; Domain={COOKIE_DOMAIN}; "
                 f"Path=/; Max-Age={SESSION_TTL}; Secure; HttpOnly; SameSite=Lax"
