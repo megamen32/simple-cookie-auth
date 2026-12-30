@@ -28,8 +28,9 @@ old_live=$("${SSH[@]}" "$LIVE" "sudo -n cat $LIVE_FILE")
 old_src=$("${SSH[@]}" "$SRC" "sudo -n cat $SRC_FILE")
 [[ $old_live == "$SSO_USER":* && $old_src == "$SSO_USER":* ]] || { echo "Файл пароля выглядит не так, как ожидалось. Ничего не менял." >&2; exit 1; }
 
-read -rsp "Новый пароль: " p1; echo
-read -rsp "Ещё раз: " p2; echo
+# IFS= keeps the spaces the owner typed; a plain read would trim them off the hash.
+IFS= read -rsp "Новый пароль: " p1; echo
+IFS= read -rsp "Ещё раз: " p2; echo
 [[ $p1 == "$p2" ]] || { echo "Пароли не совпали. Ничего не менял." >&2; exit 1; }
 (( ${#p1} >= 8 )) || { echo "Нужно хотя бы 8 символов. Ничего не менял." >&2; exit 1; }
 
