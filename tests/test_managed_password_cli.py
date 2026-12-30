@@ -174,17 +174,18 @@ class ManagedPasswordTests(unittest.TestCase):
                 access_control.change_managed_password(self.db, "managed", self.new)
         self.assertFalse(self.db.exists())
 
-    def test_password_change_fences_prior_passkey_generation_but_not_existing_cookie(self):
+    def test_password_change_keeps_the_passkey_generation_and_the_existing_cookie(self):
+        """Until 30.12.2026 the generation followed the password hash, so a password change
+        locked every key out (the owner's Touch ID after sso-passwd). It now follows the account."""
         import cookie_auth
         import passkeys
 
         signing_secret = b"synthetic-only-signing-secret"
-        old_hash = access_control.managed_password_hashes(self.db)["managed"]
-        old_generation = passkeys.account_generation(signing_secret, "managed", old_hash)
         with patch.object(cookie_auth, "read_secret", return_value=signing_secret):
             cookie = cookie_auth.make_token("managed")
+            generation = passkeys.account_generation(signing_secret, "managed", "1700000000")
             access_control.change_managed_password(self.db, "managed", self.new)
-            new_hash = access_control.managed_password_hashes(self.db)["managed"]
-            new_generation = passkeys.account_generation(signing_secret, "managed", new_hash)
-            self.assertNotEqual(old_generation, new_generation)
+            self.assertEqual(generation, passkeys.account_generation(signing_secret, "managed", "1700000000"))
+            self.assertNotEqual(  # a password change moves nothing; only another account does
+                generation, passkeys.password_generation(signing_secret, "managed", "any-hash"))
             self.assertEqual(cookie_auth.check_token(cookie), "managed")

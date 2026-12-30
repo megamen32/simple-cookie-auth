@@ -18,6 +18,7 @@ from http import HTTPStatus
 
 import access_control
 import login_limit
+import sso_settings
 
 
 HOST = os.environ.get("GPTADMIN_COOKIE_AUTH_HOST", "127.0.0.1")
@@ -45,6 +46,8 @@ ACCESS_DB = os.environ.get(
     "GPTADMIN_COOKIE_AUTH_ACCESS_DB", "/var/lib/gptadmin-cookie-auth/access.sqlite3"
 )
 SITE_CATALOG_FILE = os.environ.get("GPTADMIN_COOKIE_AUTH_SITE_CATALOG", "/app/sites.json")
+# Written back by server-44 once its copy of the password file equals the live one.
+SYNC_RECEIPT = os.path.join(os.path.dirname(ACCESS_DB), "htpasswd-sync.receipt")
 ADMIN_ENABLED = os.environ.get("GPTADMIN_COOKIE_AUTH_ADMIN_ENABLED", "1") == "1"
 INVITE_SETUP_ENABLED = os.environ.get("GPTADMIN_COOKIE_AUTH_INVITE_SETUP_ENABLED", "1") == "1"
 SERVICE_GRANT_CORE = os.environ.get("SSO_SERVICE_GRANTS_CORE", "/app/service-grants")
@@ -245,6 +248,74 @@ def passkeys_module():
         return passkeys
     except Exception:
         return None
+
+
+def account_id(account: dict) -> str:
+    """One incarnation of an account: the legacy owner is seeded once, a managed account is its creation time."""
+    return "legacy" if account["legacy"] else str(account["created_at"])
+
+
+def active_account(username: str) -> dict | None:
+    """The account row when it is active; None when it is not or the store cannot be read."""
+    try:
+        account = access_control.get_user(ACCESS_DB, username)
+    except Exception:
+        return None
+    return account if account and account["status"] == "active" else None
+
+
+def current_generation(module, username: str) -> bytes | None:
+    """Generation of the account's current incarnation; None when it may not sign in.
+
+    Keys still bound to the account's current password (the binding before 30.12.2026)
+    are moved to the account first, so a password change never strands them.
+    """
+    account = active_account(username)
+    if not account:
+        return None
+    secret = read_secret()
+    try:
+        module.rebind_password_bound_keys(
+            secret, {username: read_users().get(username, "")}, {username: account_id(account)}
+        )
+    except Exception:
+        pass
+    return module.account_generation(secret, username, account_id(account))
+
+
+def passkey_refusal_reason(module, username: str, stored_generation: bytes) -> str:
+    """Why a stored key no longer matches its account. Only a dead key gets 'stale':
+    the page then tells the device to forget it, so a key that can still be moved never does."""
+    try:
+        account = access_control.get_user(ACCESS_DB, username)
+        current_hash = read_users().get(username, "")
+    except Exception:
+        return "unavailable"
+    if not account or account["status"] != "active":
+        return "disabled"
+    still_movable = module.password_generation(read_secret(), username, current_hash)
+    return "unavailable" if hmac.compare_digest(still_movable, stored_generation) else "stale"
+
+
+def rebind_passkeys(users: dict[str, str]) -> int:
+    """At start: move every active account's keys still bound to its password. Returns how many moved."""
+    module = passkeys_module()
+    if module is None:
+        return 0
+    accounts = {}
+    for username in users:
+        account = active_account(username)
+        if account:
+            accounts[username] = account_id(account)
+    try:
+        return module.rebind_password_bound_keys(read_secret(), users, accounts)
+    except Exception:
+        print("[auth] passkey rebind skipped: store unavailable", flush=True)
+        return 0
+
+
+def invite_link(token: str) -> str:
+    return "https://auth.bezrabotnyi.com/invite#token=" + urllib.parse.quote(token, safe="-_")
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -505,6 +576,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "disabled": ("Отключён", "disabled-badge"),
             }
             badge_text, badge_class = status_labels.get(account["status"], ("Неизвестно", "disabled-badge"))
+            reset_html = (
+                '<form method="post" action="/admin" class="reset-form">'
+                '<input type="hidden" name="csrf" value="__CSRF__"><input type="hidden" name="csrf_cookie_name" value="__CSRF_NAME__">'
+                '<input type="hidden" name="action" value="reset"><input type="hidden" name="username" value="'
+                + login
+                + '"><button class="text-button" type="submit">Отправить ссылку для нового пароля</button>'
+                '<span class="field-hint">Одноразовая ссылка: пользователь сам задаст новый пароль.</span></form>'
+                if account["status"] == "active" else ""
+            )
             cards.append(
                 '<article class="account-card" data-account-card data-account-search="'
                 + html.escape((raw_name + " " + account["username"]).lower(), quote=True)
@@ -534,7 +614,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 + '</select></label><fieldset class="site-fieldset"><legend>Разрешённые сайты</legend>'
                 + site_picker(selected)
                 + '</fieldset><div class="form-footer"><span class="field-hint">Изменения применяются сразу после сохранения.</span>'
-                '<button class="primary-button" type="submit">Сохранить изменения</button></div></form></details></div></article>'
+                '<button class="primary-button" type="submit">Сохранить изменения</button></div></form>'
+                + reset_html
+                + '</details></div></article>'
             )
 
         notice_class = "error-notice" if status >= 400 else "success-notice"
@@ -682,6 +764,7 @@ input::placeholder{color:#a6adba}
 .access-details summary:after{content:"＋";float:right;color:#8688d8;font-size:13px;line-height:1}
 .access-details[open] summary:after{content:"−"}
 .access-form{padding-top:14px}
+.reset-form{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}.reset-form .field-hint{margin:0}
 .status-field{max-width:250px}
 .status-field select{min-height:38px;font-size:11px}
 .access-form .site-grid{grid-template-columns:repeat(auto-fit,minmax(220px,1fr));max-height:300px}
@@ -717,6 +800,8 @@ input::placeholder{color:#a6adba}
     <a class="active" href="#overview"><span class="nav-icon">◈</span>Обзор</a>
     <a href="#new-user"><span class="nav-icon">＋</span>Новый пользователь</a>
     <a href="#accounts"><span class="nav-icon">♙</span>Пользователи</a>
+    <a href="/passkeys"><span class="nav-icon">⚿</span>Ключи входа</a>
+    <a href="/settings"><span class="nav-icon">⚙</span>Свой пароль</a>
   </nav>
   <div class="sidebar-bottom">
     <div class="admin-mini"><span class="avatar">__ADMIN_INITIAL__</span><span><strong>__ADMIN_NAME__</strong><small>Суперадминистратор</small></span></div>
@@ -860,7 +945,13 @@ if(copyButton)copyButton.addEventListener("click",async()=>{
         csrf_cookie_name = csrf_cookie_name_for_page()
         nonce = secrets.token_urlsafe(18)
         enabled = passkeys_module() is not None
-        user = html.escape(self.current_user() or "roomhacker", quote=True)
+        signed_in = self.current_user()
+        user = html.escape(signed_in or "roomhacker", quote=True)
+        menu = (
+            f'<p class="intro">Вы вошли как <strong>{user}</strong>.</p>'
+            + sso_settings.menu_html("", bool(self._admin_user()))
+            if signed_in else ""
+        )
         redirect_json = (
             json.dumps(redirect).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
         )
@@ -895,7 +986,14 @@ async function loginWithPasskey(){
     const result=await fetch('/passkey/auth/verify',{method:'POST',credentials:'same-origin',
       headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF,'X-CSRF-Cookie-Name':CSRF_COOKIE_NAME},
       body:JSON.stringify({credential:credentialToJSON(credential)})});
-    if(!result.ok)throw new Error('Не удалось войти по ключу');
+    const answer=result.ok?{}:await result.json().catch(()=>({}));
+    if(!result.ok){
+      // A key the server no longer knows is removed from this device, so it stops offering it.
+      if(answer.credential_id&&window.PublicKeyCredential&&PublicKeyCredential.signalUnknownCredential){
+        try{await PublicKeyCredential.signalUnknownCredential({rpId:options.rpId,credentialId:answer.credential_id});}catch(e){}
+      }
+      throw new Error(answer.message||'Не удалось войти по ключу');
+    }
     location.href=redirectWithLoginFragment(REDIRECT);
   }catch(e){status.textContent=e.message||'Не удалось войти по ключу';button.disabled=false;}
 }
@@ -924,7 +1022,7 @@ a{{color:#aaa;text-decoration:none}}a:hover{{color:#ddd;text-decoration:underlin
 .status{{min-height:1.5em;color:#ff806f;margin:12px 0 0}}.status:empty{{display:none}}.hint,small{{color:#888}}small{{display:block;margin-top:18px}}
 .err{{color:#ff806f;margin:0 0 12px}}
 @media(max-width:480px){{.card{{padding:22px}}h1{{font-size:24px}}}}
-</style></head><body><main class=\"card\"><h1>Войти в bezrabotnyi.com</h1>
+</style></head><body><main class=\"card\">{menu}<h1>Войти в bezrabotnyi.com</h1>
 <p class=\"intro\">{intro}</p>{error_html}
 {passkey_html}
 <p id=\"passkey-status\" class=\"status\" aria-live=\"polite\"></p>
@@ -1056,8 +1154,7 @@ const addLink=document.querySelector('.access-link a');if(addLink)addLink.addEve
         items = []
         if module:
             try:
-                stored_hash = read_users().get(user)
-                generation = module.account_generation(read_secret(), user, stored_hash or "")
+                generation = current_generation(module, user)
                 for key in module.list_credentials(user, generation):
                     key_id = base64.urlsafe_b64encode(key["credential_id"]).decode().rstrip("=")
                     created = time.strftime("%Y-%m-%d", time.localtime(key["created_at"]))
@@ -1110,6 +1207,7 @@ async function confirmRevoke(){
 <style>body{{font-family:system-ui,sans-serif;background:#111;color:#eee;max-width:520px;margin:3rem auto;padding:1rem}}
 input,button{{display:block;box-sizing:border-box;width:100%;margin:.6rem 0;padding:.7rem;border-radius:8px;border:1px solid #444;background:#1b1b1b;color:#eee}}
 button{{background:#2d6cdf;border:0;cursor:pointer}}li{{margin:.8rem 0}}a{{color:#9abaff}}</style></head><body>
+{sso_settings.menu_html("/passkeys", bool(self._admin_user()))}
 <h1>Ключи входа</h1><p>Пользователь: {html.escape(user)}</p>{feature}
 <p id=\"status\" aria-live=\"polite\"></p><a href=\"/login\">Вернуться ко входу</a>
 <script nonce=\"{nonce}\">const CSRF={json.dumps(csrf)}, CSRF_COOKIE_NAME={json.dumps(csrf_cookie_name)};
@@ -1135,6 +1233,17 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
     def _passkey_failure(self, status: int = 400, *, clear_ceremony: bool = False) -> None:
         headers = (self._clear_ceremony_cookie(),) if clear_ceremony else ()
         self._send_json(status, {"error": "passkey operation failed"}, headers)
+
+    def _passkey_refusal(
+        self, reason: str, credential_id: bytes | None = None, username: str = ""
+    ) -> None:
+        """Answer a refused key with a plain reason; the id goes out only for a key to forget."""
+        print("[auth] passkey refused: %s%s" % (reason, " for " + username if username else ""), flush=True)
+        self._send_json(
+            sso_settings.REFUSAL_STATUS.get(reason, 400),
+            sso_settings.refusal_body(reason, b64(credential_id) if credential_id is not None else ""),
+            (self._clear_ceremony_cookie(),),
+        )
 
     def _start_passkey_authentication(self, module, _data: dict[str, object]) -> None:
         api, *types = module.webauthn_api()
@@ -1167,23 +1276,25 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
             credential_id = api.base64url_to_bytes(str(credential.get("rawId", "")))
             stored = module.get_credential(credential_id)
             if not stored:
-                self._passkey_failure(clear_ceremony=True)
+                self._passkey_refusal("unknown", credential_id)
                 return
-            users = read_users()
-            password_hash = users.get(stored["username"])
-            if not password_hash:
-                self._passkey_failure(clear_ceremony=True)
+            username = stored["username"]
+            generation = current_generation(module, username)
+            stored = module.get_credential(credential_id)  # the move above may have re-bound it just now
+            if not stored:
+                self._passkey_refusal("unknown", credential_id, username)
                 return
-            generation = module.account_generation(read_secret(), stored["username"], password_hash)
-            if not hmac.compare_digest(generation, stored["generation"]):
-                self._passkey_failure(clear_ceremony=True)
+            if not generation or not hmac.compare_digest(generation, stored["generation"]):
+                self._passkey_refusal(
+                    passkey_refusal_reason(module, username, stored["generation"]), credential_id, username
+                )
                 return
             response = credential["response"]
             user_handle = response.get("userHandle")
             if not isinstance(user_handle, str) or not hmac.compare_digest(
                 api.base64url_to_bytes(user_handle), stored["user_handle"]
             ):
-                self._passkey_failure(clear_ceremony=True)
+                self._passkey_refusal("handle", None, username)
                 return
             verification = api.verify_authentication_response(
                 credential=credential,
@@ -1195,21 +1306,20 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
                 require_user_verification=True,
             )
             if verification.credential_id != stored["credential_id"]:
-                self._passkey_failure(clear_ceremony=True)
+                self._passkey_refusal("signature", None, username)
                 return
-            latest_hash = read_users().get(stored["username"])
-            if not latest_hash or not hmac.compare_digest(
-                module.account_generation(read_secret(), stored["username"], latest_hash),
-                stored["generation"],
-            ):
-                self._passkey_failure(clear_ceremony=True)
+            latest = current_generation(module, username)
+            if not latest or not hmac.compare_digest(latest, stored["generation"]):
+                self._passkey_refusal(
+                    passkey_refusal_reason(module, username, stored["generation"]), credential_id, username
+                )
                 return
             if not module.record_success(
                 credential_id, stored["sign_count"], verification.new_sign_count
             ):
-                self._passkey_failure(clear_ceremony=True)
+                self._passkey_refusal("signature", None, username)
                 return
-            token = make_token(stored["username"])
+            token = make_token(username)
             self._send_json(
                 200,
                 {"ok": True},
@@ -1225,7 +1335,7 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         except Exception:
             # Never log assertion bytes or library exception detail.
             print("[auth] passkey authentication rejected", flush=True)
-            self._passkey_failure(clear_ceremony=True)
+            self._passkey_refusal("signature")
 
     def _start_passkey_registration(self, module, data: dict[str, object]) -> None:
         session_username = self.current_user()
@@ -1242,7 +1352,6 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
             username = requested_username.strip()
         else:
             username = ""
-        users = read_users()
         password = data.get("password")
         label = data.get("label", "Устройство")
         logical_cores = data.get("logical_cores")
@@ -1255,9 +1364,9 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         if len(user_agent) > 4096:
             self._passkey_failure(400)
             return
+        generation = current_generation(module, username) if username else None
         if (
-            not username
-            or username not in users
+            not generation
             or not isinstance(password, str)
             or not isinstance(label, str)
         ):
@@ -1275,8 +1384,6 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         if logical_cores is not None:
             suffix = f" · {logical_cores} ядер"
             label = label[: max(1, 48 - len(suffix))] + suffix
-        password_hash = users[username]
-        generation = module.account_generation(read_secret(), username, password_hash)
         user_handle, excluded = module.principal_for_registration(username, generation)
         api, attestation, attachment, selection, descriptor, resident_key, verification = (
             module.webauthn_api()
@@ -1334,11 +1441,8 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
             self._passkey_failure(clear_ceremony=True)
             return
         try:
-            password_hash = read_users().get(username)
-            if not password_hash or not hmac.compare_digest(
-                module.account_generation(read_secret(), username, password_hash),
-                state["generation"],
-            ):
+            generation = current_generation(module, username)
+            if not generation or not hmac.compare_digest(generation, state["generation"]):
                 self._passkey_failure(clear_ceremony=True)
                 return
             api, *_ = module.webauthn_api()
@@ -1352,11 +1456,8 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
             if not verified.user_verified:
                 self._passkey_failure(clear_ceremony=True)
                 return
-            latest_hash = read_users().get(username)
-            if not latest_hash or not hmac.compare_digest(
-                module.account_generation(read_secret(), username, latest_hash),
-                state["generation"],
-            ):
+            latest = current_generation(module, username)
+            if not latest or not hmac.compare_digest(latest, state["generation"]):
                 self._passkey_failure(clear_ceremony=True)
                 return
             saved = module.save_credential(
@@ -1383,12 +1484,11 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
 
     def _revoke_passkey(self, module, data: dict[str, object]) -> None:
         username = self.current_user()
-        users = read_users()
         password = data.get("password")
         credential_text = data.get("credential_id")
+        generation = current_generation(module, username) if username else None
         if (
-            not username
-            or username not in users
+            not generation
             or not isinstance(password, str)
             or not isinstance(credential_text, str)
         ):
@@ -1405,7 +1505,6 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         try:
             api, *_ = module.webauthn_api()
             credential_id = api.base64url_to_bytes(credential_text)
-            generation = module.account_generation(read_secret(), username, users[username])
             if not module.revoke_credential(username, generation, credential_id):
                 self._passkey_failure(404)
                 return
@@ -1413,6 +1512,99 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         except Exception:
             print("[auth] passkey revocation rejected", flush=True)
             self._passkey_failure()
+
+    def _settings_page(self, message: str = "", status: int = 200) -> None:
+        user = self.current_user()
+        if not user:
+            self.send_response(HTTPStatus.FOUND)
+            self._security_headers()
+            self.send_header("Location", "/login?rd=%2Fsettings")
+            self.end_headers()
+            return
+        csrf, csrf_name, nonce = self._csrf_value(), csrf_cookie_name_for_page(), secrets.token_urlsafe(18)
+        account = active_account(user) or {}
+        page = sso_settings.settings_page(
+            username=user, is_admin=bool(self._admin_user()), csrf=csrf, csrf_cookie_name=csrf_name,
+            message=message, legacy=bool(account.get("legacy")), sync=self._password_sync_note(account),
+        )
+        self._send_html(page, csrf=csrf, nonce=nonce, csrf_cookie_name=csrf_name, status=status)
+
+    def _password_sync_note(self, account: dict) -> str:
+        """For the owner: is the spare copy of the password file equal to the live one."""
+        if not account.get("legacy"):
+            return ""
+        try:
+            with open(HTPASSWD, encoding="utf-8") as handle:
+                live = handle.read()
+            try:
+                with open(SYNC_RECEIPT, encoding="utf-8") as handle:
+                    receipt = handle.read()
+            except OSError:
+                receipt = ""
+            age = max(0, int(time.time() - os.stat(HTPASSWD).st_mtime))
+        except OSError:
+            return sso_settings.sync_note("", "", sso_settings.SYNC_GRACE_SECONDS)
+        return sso_settings.sync_note(live, receipt, age)
+
+    def _settings_post(self) -> None:
+        data = self._form_data()
+        user = self.current_user()
+        if data is None or not user:
+            self._send_json(403, {"error": "request rejected"})
+            return
+        if data.get("action", [""])[0] == "password":
+            self._change_own_password(user, data)
+            return
+        self._settings_page("Неизвестная операция.", status=400)
+
+    def _change_own_password(self, user: str, data) -> None:
+        old, new = data.get("old_password", [""])[0], data.get("new_password", [""])[0]
+        problem = sso_settings.validate_password_change(old, new, data.get("new_password_confirm", [""])[0])
+        if problem:
+            self._settings_page(problem, status=400)
+            return
+        wait = LOGIN_ATTEMPTS.begin(self._visitor())
+        if wait:
+            self._settings_page("Слишком много попыток. Повторите через %d мин." % max(1, wait // 60), status=429)
+            return
+        account = active_account(user)
+        if not account or not verify_password(user, old):
+            self._settings_page("Текущий пароль неверен.", status=400)
+            return
+        LOGIN_ATTEMPTS.succeed(self._visitor())
+        if account["legacy"]:
+            message, status = self._change_legacy_password(user, new)
+        else:
+            try:
+                access_control.change_managed_password(ACCESS_DB, user, new)
+            except Exception:
+                print("[auth] own password change failed for %s" % user, flush=True)
+                message, status = "Не удалось сохранить пароль. Ничего не изменено.", 400
+            else:
+                message, status = "Пароль изменён. Ключи входа продолжают работать.", 200
+        if status == 200:
+            print("[auth] password changed in the web for %s" % user, flush=True)
+        self._settings_page(message, status=status)
+
+    def _change_legacy_password(self, user: str, new: str) -> tuple[str, int]:
+        """The owner's password lives in the mounted password file; server-44 pulls a copy every minute."""
+        try:
+            with open(HTPASSWD, "r", encoding="utf-8") as handle:
+                before = handle.read()
+            sso_settings.write_in_place(
+                HTPASSWD,
+                sso_settings.htpasswd_with_new_password(before, user, sso_settings.apr1_hash(new)),
+            )
+            if not verify_password(user, new):
+                raise OSError("written password does not verify")
+        except Exception:
+            try:
+                sso_settings.write_in_place(HTPASSWD, before)
+            except Exception:
+                pass
+            print("[auth] own password change failed for the legacy account", flush=True)
+            return "Не удалось записать пароль. Ничего не изменено.", 400
+        return "Пароль изменён. Копия на запасном узле обновится в течение минуты.", 200
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -1425,6 +1617,9 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
             return
         if path == "/passkeys":
             self._passkeys_page()
+            return
+        if path == "/settings":
+            self._settings_page()
             return
         if path in ("/check", "/auth/check"):
             user = self.current_user()
@@ -1521,6 +1716,9 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
                 SERVICE_GRANT_SLOTS.release()
             self._send_json(status, reply)
             return
+        if parsed.path == "/settings":
+            self._settings_post()
+            return
         if parsed.path == "/admin":
             data = self._form_data()
             admin = self._admin_user()
@@ -1534,12 +1732,24 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
                 sites = data.get("sites", [])
                 try:
                     token, _ = access_control.create_invite(ACCESS_DB, username, display_name, sites)
-                    invite_url = "https://auth.bezrabotnyi.com/invite#token=" + urllib.parse.quote(token, safe="-_")
-                    self._admin_page("Пользователь добавлен. Скопируйте ссылку и передайте её пользователю.", invite_url)
+                    self._admin_page(
+                        "Пользователь добавлен. Скопируйте ссылку и передайте её пользователю.",
+                        invite_link(token),
+                    )
                 except ValueError:
                     self._admin_page("Проверьте логин и список сайтов.", status=400)
                 except Exception:
                     self._admin_page("Не удалось создать пользователя. Проверьте, не занят ли логин.", status=400)
+                return
+            if action == "reset":
+                try:
+                    token, _ = access_control.issue_reset_invite(ACCESS_DB, data.get("username", [""])[0])
+                except ValueError:
+                    self._admin_page("Ссылку можно выдать только обычной учётной записи.", status=400)
+                except Exception:
+                    self._admin_page("Не удалось создать ссылку.", status=400)
+                else:
+                    self._admin_page("Ссылка для нового пароля создана. Передайте её пользователю.", invite_link(token))
                 return
             if action == "update":
                 username = data.get("username", [""])[0]
@@ -1686,5 +1896,9 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
 
 
 if __name__ == "__main__":
-    access_control.initialize(ACCESS_DB, read_site_catalog(), read_users())
+    users = read_users()
+    access_control.initialize(ACCESS_DB, read_site_catalog(), users)
+    moved = rebind_passkeys(users)
+    if moved:
+        print("[auth] passkey rebind: %d key(s) now belong to the account, not the password" % moved, flush=True)
     http.server.ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

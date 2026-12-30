@@ -40,6 +40,7 @@ class PasskeyDeviceMetadataTests(unittest.TestCase):
                 CHALLENGE_TTL_SECONDS=300,
                 RP_ID="auth.bezrabotnyi.com",
                 account_generation=Mock(return_value=b"generation"),
+                rebind_password_bound_keys=Mock(return_value=0),
                 principal_for_registration=Mock(return_value=(b"user-handle", [])),
                 create_challenge=Mock(return_value=("challenge-id", b"challenge")),
                 webauthn_api=Mock(return_value=(
@@ -56,6 +57,8 @@ class PasskeyDeviceMetadataTests(unittest.TestCase):
                 )),
             )
             with patch.object(cookie_auth, "read_users", return_value={"roomhacker": "hash"}), \
+                 patch.object(cookie_auth.access_control, "get_user", return_value={
+                     "username": "roomhacker", "status": "active", "legacy": 1}), \
                  patch.object(cookie_auth, "verify_password", return_value=True), \
                  patch.object(cookie_auth, "read_secret", return_value=b"test-signing-secret"):
                 handler._start_passkey_registration(module, {

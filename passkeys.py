@@ -109,14 +109,62 @@ def _connect(*, initialize: bool = False) -> sqlite3.Connection:
         raise PasskeyStoreError("passkey store unavailable") from exc
 
 
-def account_generation(signing_secret: bytes, username: str, password_hash: str) -> bytes:
-    """Bind credentials to the current htpasswd account incarnation.
+def account_generation(signing_secret: bytes, username: str, account_id: str) -> bytes:
+    """Bind credentials to one incarnation of the account, never to its password.
 
-    A password-hash change requires passkey re-enrollment. The raw htpasswd
-    hash is never copied into the passkey database.
+    A password change keeps every key; an account created anew has another
+    `account_id` and never meets the keys of the previous one.
     """
+    message = b"passkey-account-v2\0" + username.encode() + b"\0" + account_id.encode()
+    return hmac.new(signing_secret, message, hashlib.sha256).digest()
+
+
+def password_generation(signing_secret: bytes, username: str, password_hash: str) -> bytes:
+    """The binding used until 30.12.2026 (the password hash). Kept only to move such keys."""
     message = b"passkey-account-v1\0" + username.encode() + b"\0" + password_hash.encode()
     return hmac.new(signing_secret, message, hashlib.sha256).digest()
+
+
+def rebind_password_bound_keys(
+    signing_secret: bytes, password_hashes: dict[str, str], account_ids: dict[str, str]
+) -> int:
+    """Move keys provably bound to the account's *current* password to the account itself.
+
+    Only a generation equal to the v1 binding of the password hash in force moves, so a
+    key of an older password or of a former account is never revived. Returns how many moved.
+    """
+    if not DB_PATH.exists():
+        return 0
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        moved = 0
+        for username, account_id in account_ids.items():
+            bound = password_generation(signing_secret, username, password_hashes.get(username, ""))
+            target = account_generation(signing_secret, username, account_id)
+            principal = conn.execute(
+                "SELECT generation FROM principals WHERE username=?", (username,)
+            ).fetchone()
+            moved_here = conn.execute(
+                "UPDATE credentials SET generation=? WHERE username=? AND generation=?",
+                (target, username, bound),
+            ).rowcount
+            # A moved key proves the principal is the current one's, whatever its row said.
+            if moved_here or (principal is not None and hmac.compare_digest(principal[0], bound)):
+                conn.execute(
+                    "UPDATE principals SET generation=? WHERE username=?", (target, username)
+                )
+            moved += moved_here
+        conn.execute("COMMIT")
+        return moved
+    except Exception as exc:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise PasskeyStoreError("passkey store unavailable") from exc
+    finally:
+        conn.close()
 
 
 def principal_for_registration(username: str, generation: bytes) -> tuple[bytes, list[bytes]]:

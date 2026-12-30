@@ -35,6 +35,10 @@ jobs:
           python3 -m unittest discover -s tests -p test_login_status_message.py
           python3 -m unittest discover -s tests -p test_passkey_login_availability.py
           python3 -m unittest discover -s tests -p test_sso_passwd.py
+          python3 -m unittest discover -s tests -p test_passkey_account_binding.py
+          python3 -m unittest discover -s tests -p test_passkey_refusal_page.py
+          python3 -m unittest discover -s tests -p test_sso_settings.py
+          python3 -m unittest discover -s tests -p test_passkey_device_metadata.py
 
       - name: Build only the immutable public source tree
         shell: bash
