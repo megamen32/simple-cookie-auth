@@ -26,7 +26,7 @@ check() {
 
 old_live=$("${SSH[@]}" "$LIVE" "sudo -n cat $LIVE_FILE")
 old_src=$("${SSH[@]}" "$SRC" "sudo -n cat $SRC_FILE")
-[[ $old_live == "$SSO_USER":* && $old_src == "$SSO_USER":* ]] || { echo "Файл пароля выглядит не так, как ожидалось. Ничего не менял." >&2; exit 1; }
+[[ $old_live == "$SSO_USER":* && $old_src == "$SSO_USER":* && $old_live != *$'\n'* && $old_src != *$'\n'* ]] || { echo "Файл пароля выглядит не так, как ожидалось (нужна одна строка $SSO_USER). Ничего не менял." >&2; exit 1; }
 
 # IFS= keeps the spaces the owner typed; a plain read would trim them off the hash.
 IFS= read -rsp "Новый пароль: " p1; echo
@@ -38,19 +38,31 @@ hash=$(printf '%s\n' "$p1" | openssl passwd -apr1 -stdin)
 [[ $hash == '$apr1$'* ]] || { echo "Не получилось посчитать хеш. Ничего не менял." >&2; exit 1; }
 line="$SSO_USER:$hash"
 
+# Runs on every exit after the first write: a failed command, Ctrl-C, a closed terminal, a kill.
+changed=0
 undo() {
-    put "$LIVE" "$LIVE_FILE" "$old_live" || true
-    put "$SRC" "$SRC_FILE" "$old_src" || true
-    "${SSH[@]}" "$SRC" "sudo -n systemctl start sso-access-sync.service" || true
-    echo "Что-то не получилось, вернул старый пароль." >&2
+    restored=1
+    put "$LIVE" "$LIVE_FILE" "$old_live" || restored=0
+    put "$SRC" "$SRC_FILE" "$old_src" || restored=0
+    "${SSH[@]}" "$SRC" "sudo -n systemctl start sso-access-sync.service" || restored=0
+    if ((restored)); then echo "Что-то не получилось, вернул старый пароль." >&2
+    else echo "Что-то не получилось, и вернуть старый пароль вышло не всё. Сверь файлы пароля на 88 и 44 руками." >&2; fi
 }
-trap undo ERR INT TERM
+finish() {
+    local status=$?
+    if ((changed)); then undo; ((restored)) || status=2; fi
+    exit "$status"
+}
+trap finish EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
+changed=1
 put "$LIVE" "$LIVE_FILE" "$line"
 check "$p1"
 put "$SRC" "$SRC_FILE" "$line"
 # Returns only when the spare copy has been compared or replaced.
 "${SSH[@]}" "$SRC" "sudo -n systemctl start sso-access-sync.service"
-
-trap - ERR INT TERM
+changed=0
 echo "Готово. Входи с новым паролем, логин $SSO_USER."
