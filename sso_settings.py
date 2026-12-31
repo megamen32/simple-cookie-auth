@@ -11,6 +11,8 @@ import html
 import os
 import subprocess
 
+from sso_ui import frame, menu_html, notice
+
 MIN_PASSWORD = 12
 MAX_PASSWORD = 1024
 # The spare node pulls the password file every minute; longer than this means it failed.
@@ -30,8 +32,6 @@ REFUSALS = {
 # The device is told to forget only a key that can never sign in again.
 FORGET = frozenset({"unknown", "stale"})
 REFUSAL_STATUS = {"unavailable": 503}
-
-MENU = (("/settings", "Пароль"), ("/passkeys", "Ключи входа"), ("/admin", "Пользователи"))
 
 
 def refusal_body(reason: str, credential_id: str = "") -> dict[str, str]:
@@ -120,51 +120,38 @@ def sync_note(live_text: str, receipt_text: str, live_age: int) -> str:
             "Синхронизация на server-44 остановилась: проверьте её таймер.")
 
 
-MENU_STYLE = (
-    "<style>.sso-menu{display:flex;gap:18px;flex-wrap:wrap;margin:0 0 18px;padding:10px 14px;"
-    "border:1px solid #444;border-radius:10px;font:14px system-ui,sans-serif}"
-    ".sso-menu a{color:inherit}.sso-menu a[aria-current=page]{font-weight:700}</style>"
-)
-
-
-def menu_html(active: str, is_admin: bool) -> str:
-    """One visible menu, so password, keys and users are found from every page."""
-    links = []
-    for href, title in MENU:
-        if href == "/admin" and not is_admin:
-            continue
-        current = ' aria-current="page"' if href == active else ""
-        links.append(f'<a href="{href}"{current}>{title}</a>')
-    return MENU_STYLE + '<nav class="sso-menu" aria-label="Настройки входа">' + "".join(links) + "</nav>"
-
-
 def settings_page(
     *, username: str, is_admin: bool, csrf: str, csrf_cookie_name: str,
-    message: str = "", legacy: bool = False, sync: str = "",
+    message: str = "", legacy: bool = False, sync: str = "", error: bool = False,
 ) -> str:
     """The signed-in settings page: own password, where keys are added, the sync state."""
     hidden = (
         f'<input type="hidden" name="csrf" value="{html.escape(csrf, quote=True)}">'
         f'<input type="hidden" name="csrf_cookie_name" value="{html.escape(csrf_cookie_name, quote=True)}">'
     )
-    message_html = f'<p class="msg" role="status">{html.escape(message)}</p>' if message else ""
-    sync_html = f'<p class="sync">{html.escape(sync)}</p>' if legacy and sync else ""
-    return f'''<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Пароль · SSO</title>
-<style>body{{font-family:system-ui,sans-serif;background:#111;color:#eee;max-width:520px;margin:3rem auto;padding:1rem}}
-input,button{{display:block;box-sizing:border-box;width:100%;margin:.6rem 0;padding:.7rem;border-radius:8px;border:1px solid #444;background:#1b1b1b;color:#eee;font:inherit}}
-button{{background:#2d6cdf;border:0;cursor:pointer}}section{{margin:1.6rem 0}}a{{color:#9abaff}}
-.msg,.sync{{border:1px solid #444;border-radius:8px;padding:.7rem}}h1{{font-size:24px}}h2{{font-size:18px;margin:0 0 .4rem}}</style></head><body>
-{menu_html("/settings", is_admin)}
-<h1>Пароль</h1><p>Пользователь: {html.escape(username)}</p>{message_html}{sync_html}
-<section><h2>Сменить свой пароль</h2>
-<form method="post" action="/settings">{hidden}<input type="hidden" name="action" value="password">
-<label>Текущий пароль<input name="old_password" type="password" autocomplete="current-password" required></label>
-<label>Новый пароль (не менее {MIN_PASSWORD} символов)<input name="new_password" type="password" autocomplete="new-password" minlength="{MIN_PASSWORD}" maxlength="{MAX_PASSWORD}" required></label>
-<label>Новый пароль ещё раз<input name="new_password_confirm" type="password" autocomplete="new-password" required></label>
-<button type="submit">Сменить пароль</button></form>
-<p>Ключи входа продолжают работать и после смены пароля.</p></section>
-<section><h2>Ключ входа</h2>
-<p>Добавить ключ этого устройства можно на странице входа: введите пароль и нажмите «Добавить ключ входа».</p>
-<p><a href="/login">Добавить ключ</a> · <a href="/passkeys">Мои ключи</a></p></section>
-</body></html>'''
+    message_html = notice(message, error=error)
+    sync_html = f'<div class="feedback"><p class="sync">{html.escape(sync)}</p></div>' if legacy and sync else ""
+    content = f'''{message_html}
+<section class="panel">
+  <div class="panel-heading"><h2>Сменить пароль</h2><p>Ключи входа продолжат работать.</p></div>
+  <div class="panel-body">
+    <form method="post" action="/settings">{hidden}<input type="hidden" name="action" value="password">
+      <div class="form-fields">
+        <label class="text-field"><span>Текущий пароль</span><input name="old_password" type="password" autocomplete="current-password" required></label>
+        <label class="text-field"><span>Новый пароль (не менее {MIN_PASSWORD} символов)</span><input name="new_password" type="password" autocomplete="new-password" minlength="{MIN_PASSWORD}" maxlength="{MAX_PASSWORD}" required></label>
+        <label class="text-field"><span>Повторите новый пароль</span><input name="new_password_confirm" type="password" autocomplete="new-password" required></label>
+      </div>
+      <div class="action-row"><button type="submit" class="primary-button">Сменить пароль</button></div>
+    </form>
+    {sync_html}
+  </div>
+</section>
+<section class="panel">
+  <div class="panel-heading"><h2>Ключи входа</h2><p>Чтобы добавить ключ этого устройства, введите пароль на странице входа.</p></div>
+  <div class="panel-body"><div class="action-row">
+    <a class="secondary-button" href="/login">Добавить ключ</a>
+    <a class="link" href="/passkeys">Мои ключи</a>
+  </div></div>
+</section>'''
+    return frame("/settings", "Свой пароль", content, username=username, is_admin=is_admin,
+                 eyebrow="Настройки входа", intro=f"Вы меняете пароль для {username}.", compact=True)

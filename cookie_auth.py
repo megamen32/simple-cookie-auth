@@ -19,6 +19,7 @@ from http import HTTPStatus
 import access_control
 import login_limit
 import sso_settings
+import sso_ui
 
 
 HOST = os.environ.get("GPTADMIN_COOKIE_AUTH_HOST", "127.0.0.1")
@@ -652,14 +653,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 + '</details></div></article>'
             )
 
-        notice_class = "error-notice" if status >= 400 else "success-notice"
-        message_html = (
-            '<div class="notice ' + notice_class + '" role="status" aria-live="polite"><span class="notice-icon">✓</span><p>'
-            + html.escape(message)
-            + "</p></div>"
-            if message
-            else ""
-        )
+        message_html = sso_ui.notice(message, error=status >= 400)
         invite_html = ""
         if invite_url:
             invite_html = (
@@ -671,180 +665,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 + '"><button id="copy-link" class="primary-button" type="button">Скопировать ссылку</button></div></div></section>'
             )
 
-        page = """<!doctype html>
-<html lang="ru">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="light">
-<title>Пользователи и доступ · SSO</title>
-<style>
-:root{color-scheme:light;--ink:#172033;--muted:#788397;--line:#e7eaf1;--paper:#fff;--canvas:#f4f6fa;--nav:#121a2b;--accent:#5757e8;--accent-dark:#4141cf;--accent-soft:#efefff;--green:#1b8b64;--green-soft:#e9f7f0;--amber:#ad6b13;--amber-soft:#fff5df;--red:#b74a54;--red-soft:#fff0f1;--shadow:0 18px 45px rgba(22,34,55,.07)}
-*{box-sizing:border-box}
-html{scroll-behavior:smooth}
-body{margin:0;background:var(--canvas);color:var(--ink);font:15px/1.5 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-button,input,select{font:inherit}
-button{cursor:pointer}
-a{color:inherit;text-decoration:none}
-.layout{min-height:100vh}
-.sidebar{position:fixed;inset:0 auto 0 0;width:252px;padding:28px 18px;background:var(--nav);color:#eef1fb;display:flex;flex-direction:column;z-index:2}
-.brand{display:flex;align-items:center;gap:12px;padding:2px 10px 32px}
-.brand-mark{width:36px;height:36px;border-radius:12px;background:linear-gradient(145deg,#7776ff,#5553e8);display:grid;place-items:center;color:white;font-weight:800;box-shadow:0 8px 22px #4f4bd955}
-.brand-name{font-weight:750;font-size:15px;letter-spacing:.01em}
-.brand-caption{display:block;color:#8d98ad;font-size:11px;margin-top:1px}
-.nav-label{padding:0 12px 8px;color:#737f96;text-transform:uppercase;letter-spacing:.12em;font-size:10px;font-weight:750}
-.side-nav{display:grid;gap:5px}
-.side-nav a{padding:11px 12px;border-radius:10px;color:#aeb8cb;display:flex;align-items:center;gap:11px;font-size:13px;font-weight:600}
-.side-nav a:hover,.side-nav a.active{color:white;background:#252f43}
-.nav-icon{width:20px;text-align:center;color:#aaa9ff;font-size:16px}
-.sidebar-bottom{margin-top:auto;padding:16px 10px 4px;border-top:1px solid #293347}
-.admin-mini{display:flex;align-items:center;gap:10px}
-.admin-mini .avatar{width:34px;height:34px;background:#293451;color:#c8c7ff}
-.admin-mini strong{display:block;font-size:12px}
-.admin-mini small{display:block;color:#8d98ad;font-size:11px}
-.logout{display:inline-block;margin:14px 0 0 44px;font-size:12px;color:#aab4c7}
-.logout:hover{color:white}
-.main{margin-left:252px;max-width:1480px;padding:36px clamp(24px,4vw,64px) 72px}
-.topline{display:flex;justify-content:space-between;align-items:center;margin-bottom:30px;color:var(--muted);font-size:12px}
-.breadcrumb{display:flex;align-items:center;gap:9px}
- .breadcrumb strong{color:#333d51;font-weight:650}
-.top-actions{display:flex;align-items:center;gap:14px}.top-logout{color:#7d879a;font-size:11px;font-weight:650}.top-logout:hover{color:#343e53}
-.secure-pill{display:flex;align-items:center;gap:7px;border:1px solid #dcefe6;background:#f0fbf5;color:#247a5b;border-radius:999px;padding:6px 11px;font-size:11px;font-weight:700}
-.secure-dot{width:7px;height:7px;background:#32a878;border-radius:50%;box-shadow:0 0 0 3px #32a87820}
-.hero{display:flex;justify-content:space-between;align-items:flex-end;gap:24px;margin-bottom:28px}
-.eyebrow{margin:0 0 8px;color:var(--accent);font-size:10px;letter-spacing:.14em;text-transform:uppercase;font-weight:800}
-h1{margin:0;font-size:clamp(28px,3.3vw,38px);line-height:1.12;letter-spacing:-.045em;font-weight:760}
-.hero-copy{max-width:570px;margin:11px 0 0;color:var(--muted);font-size:14px}
-.hero-policy{min-width:220px;padding:14px 17px;border:1px solid #dfe4ee;border-radius:14px;background:#fff}
-.hero-policy strong{display:block;font-size:12px}
-.hero-policy span{display:block;margin-top:4px;color:var(--muted);font-size:11px}
-.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px;margin-bottom:24px}
-.stat-card{padding:17px 19px;border:1px solid var(--line);border-radius:15px;background:var(--paper);box-shadow:0 4px 14px #17203305}
-.stat-top{display:flex;justify-content:space-between;align-items:center;color:var(--muted);font-size:11px;font-weight:650}
-.stat-icon{display:grid;place-items:center;width:29px;height:29px;border-radius:9px;background:var(--accent-soft);color:var(--accent);font-weight:800}
-.stat-value{display:block;margin-top:10px;font-size:27px;line-height:1;font-weight:760;letter-spacing:-.04em}
-.stat-caption{display:block;margin-top:7px;color:#9aa3b3;font-size:10px}
-.content-grid{display:grid;grid-template-columns:minmax(280px,.82fr) minmax(0,1.45fr);gap:20px;align-items:start}
-.panel{border:1px solid var(--line);border-radius:18px;background:var(--paper);box-shadow:var(--shadow)}
-.panel-heading{padding:22px 23px 16px;border-bottom:1px solid #eef0f5}
-.panel-heading h2{margin:0;font-size:16px;letter-spacing:-.02em}
-.panel-heading p{margin:5px 0 0;color:var(--muted);font-size:12px}
-.create-panel{position:sticky;top:20px}
-.create-form{padding:20px 23px 23px}
-.form-fields{display:grid;gap:15px}
-.text-field,.status-field{display:grid;gap:6px}
-.text-field>span,.status-field>span,.search-field>span{font-size:11px;font-weight:700;color:#505b70}
-.text-field input,.search-field input,.status-field select,.invite-link-row input{width:100%;min-height:42px;border:1px solid #dce1eb;border-radius:10px;background:#fff;padding:9px 12px;color:var(--ink);outline:none;transition:border .15s,box-shadow .15s}
-input::placeholder{color:#a6adba}
-.text-field input:focus,.search-field input:focus,.status-field select:focus,.invite-link-row input:focus{border-color:#7878f0;box-shadow:0 0 0 3px #5757e81a}
-.fieldset-label{display:flex;justify-content:space-between;align-items:baseline;margin:0 0 8px}
- .site-fieldset>legend{padding:0;font-size:12px;font-weight:750}
-.fieldset-label small{color:var(--muted);font-size:10px}
-.site-fieldset{margin:17px 0 0;padding:14px 0 0;border:0;border-top:1px solid #eef0f5}
-.site-picker-head{display:grid;gap:9px;margin-bottom:9px}
-.search-field{display:block}
-.search-field input{min-height:38px;font-size:12px}
-.picker-actions{display:flex;align-items:center;gap:9px;color:var(--muted);font-size:10px}
-.picker-actions [data-selected-count]{margin-right:auto;color:#536078;font-weight:700}
-.text-button{padding:4px 0;border:0;background:none;color:var(--accent);font-size:10px;font-weight:700}
-.text-button:hover{text-decoration:underline}
-.text-button.muted{color:#8490a3}
-.site-grid{display:grid;grid-template-columns:1fr;gap:5px;max-height:245px;overflow:auto;padding:2px 4px 2px 1px;scrollbar-color:#d5d9e4 transparent;scrollbar-width:thin}
-.site-option{display:flex;align-items:center;gap:9px;min-width:0;padding:8px 9px;border:1px solid transparent;border-radius:10px;background:#f8f9fc;cursor:pointer;transition:background .15s,border .15s}
-.site-option:hover{background:#f1f2ff;border-color:#e4e3ff}
-.site-option:has(input:checked){background:#f2f1ff;border-color:#dedcff}
-.site-option input{position:absolute;opacity:0;width:1px;height:1px}
-.site-check{flex:0 0 16px;width:16px;height:16px;border:1px solid #ccd2df;border-radius:5px;background:#fff}
-.site-option input:checked+.site-check{background:var(--accent);border-color:var(--accent);box-shadow:inset 0 0 0 3px white}
-.site-option:focus-within{outline:3px solid #5757e829}
-.site-copy{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-width:0}
-.site-copy strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;font-weight:650}
-.site-copy small{flex:none;color:#9aa3b3;font-size:9px}
-.field-hint{margin:8px 0 0;color:#919bad;font-size:10px}
-.primary-button{min-height:40px;padding:9px 14px;border:1px solid var(--accent);border-radius:10px;background:var(--accent);color:#fff;font-size:11px;font-weight:750;box-shadow:0 5px 12px #5757e824;transition:background .15s,transform .15s}
-.primary-button:hover{background:var(--accent-dark);transform:translateY(-1px)}
-.primary-button:focus-visible,.text-button:focus-visible,.side-nav a:focus-visible,summary:focus-visible{outline:3px solid #7776ff55;outline-offset:2px}
-.create-submit{width:100%;margin-top:17px}
-.directory-panel{min-width:0}
-.directory-toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:15px 21px;border-bottom:1px solid #eef0f5}
-.directory-toolbar .search-field{flex:1;max-width:310px}
-.directory-toolbar .search-field input{min-height:36px}
-.directory-count{color:var(--muted);font-size:10px;white-space:nowrap}
-.account-list{display:grid;gap:10px;padding:14px}
-.account-card{padding:15px 16px;border:1px solid var(--line);border-radius:14px;background:#fff;transition:border .15s,box-shadow .15s}
-.account-card:hover{border-color:#d4d7e7;box-shadow:0 8px 20px #17203308}
-.account-identity{display:flex;align-items:center;gap:11px;min-width:0}
-.avatar{flex:none;width:38px;height:38px;display:grid;place-items:center;border-radius:12px;background:#e9edff;color:#4b4bd3;font-size:14px;font-weight:800}
-.owner-avatar{background:#27334d;color:#c7c6ff}
-.account-title{min-width:0;flex:1}
-.account-identity h3{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:0;font-size:13px;font-weight:750}
-.account-identity p{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:2px 0 0;color:var(--muted);font-size:10px}
-.status-badge{flex:none;border-radius:999px;padding:5px 8px;font-size:9px;font-weight:750}
-.admin-badge{background:#f0efff;color:#5851c9}
-.active-badge{background:var(--green-soft);color:#247b5f}
-.pending-badge{background:var(--amber-soft);color:#9b6417}
-.disabled-badge{background:var(--red-soft);color:#a3454d}
-.owner-note{display:flex;align-items:center;gap:10px;margin:13px 0 0 49px;padding:10px 12px;border-radius:10px;background:#f7f8fc}
-.owner-check{width:21px;height:21px;border-radius:7px;display:grid;place-items:center;background:#e3f4ed;color:#278363;font-size:12px}
-.owner-note strong,.owner-note small{display:block}
-.owner-note strong{font-size:10px}
-.owner-note small{margin-top:2px;color:var(--muted);font-size:9px}
-.account-summary{margin:11px 0 0 49px;color:#68758a;font-size:10px}
-.grant-dot{display:inline-block;width:7px;height:7px;margin-right:6px;border-radius:50%;background:#7c79ed}
-.access-details{margin-top:12px;border-top:1px solid #f0f1f5}
-.access-details summary{padding:11px 0 0;list-style:none;color:var(--accent);font-weight:750;font-size:10px;cursor:pointer}
-.access-details summary::-webkit-details-marker{display:none}
-.access-details summary:after{content:"＋";float:right;color:#8688d8;font-size:13px;line-height:1}
-.access-details[open] summary:after{content:"−"}
-.access-form{padding-top:14px}
-.reset-form{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}.reset-form .field-hint{margin:0}
-.status-field{max-width:250px}
-.status-field select{min-height:38px;font-size:11px}
-.access-form .site-grid{grid-template-columns:repeat(auto-fit,minmax(220px,1fr));max-height:300px}
-.form-footer{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:13px}
-.form-footer .field-hint{max-width:210px;margin:0}
-.empty-state{padding:38px 16px;text-align:center;color:var(--muted);font-size:12px}
-.empty-state strong{display:block;margin-bottom:5px;color:#39445a;font-size:13px}
-.notice{display:flex;align-items:center;gap:10px;margin:0 0 20px;padding:13px 16px;border:1px solid #cfecdd;border-radius:13px;background:#f0fbf5;color:#226b50}
-.notice p{margin:0;font-size:12px;font-weight:650}
- .notice-icon{width:24px;height:24px;display:grid;place-items:center;border-radius:8px;background:#d9f2e4;color:#1c805b}
-.error-notice{border-color:#f3d1d4;background:#fff4f4;color:#9e3d49}.error-notice .notice-icon{background:#ffe0e2;color:#a6404c}
-.invite-card{display:flex;gap:17px;margin:0 0 22px;padding:21px;border:1px solid #dad9ff;border-radius:16px;background:linear-gradient(120deg,#f5f4ff,#fff 65%);box-shadow:0 12px 30px #514ddd0d}
-.invite-icon{flex:none;width:42px;height:42px;border-radius:13px;display:grid;place-items:center;background:#e6e4ff;color:#5553d7;font-size:20px}
-.invite-copy{min-width:0;flex:1}
-.invite-copy h2{margin:0;font-size:15px}
-.invite-copy>p:not(.eyebrow){margin:5px 0 12px;color:var(--muted);font-size:11px}
-.invite-link-row{display:flex;gap:8px}
-.invite-link-row input{min-width:0;font-size:10px}
-.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
-[hidden]{display:none!important}
-@media(max-width:1120px){.content-grid{grid-template-columns:minmax(270px,.8fr) minmax(0,1.2fr)}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.site-copy small{display:none}}
-@media(max-width:820px){.sidebar{position:static;width:auto;padding:12px 18px;display:block}.brand{padding:0}.brand-caption,.nav-label,.sidebar-bottom{display:none}.side-nav{display:flex;gap:4px;margin-top:13px;overflow:auto}.side-nav a{padding:8px 10px;font-size:11px;white-space:nowrap}.nav-icon{display:none}.main{margin:0;padding:24px 18px 48px}.topline{margin-bottom:23px}.hero{align-items:flex-start}.hero-policy{display:none}.create-panel{position:static}.content-grid{grid-template-columns:1fr}}
-@media(max-width:520px){.topline{align-items:flex-start}.secure-pill{font-size:0;padding:8px}.secure-dot{width:8px;height:8px}.hero{margin-bottom:20px}h1{font-size:29px}.hero-copy{font-size:12px}.stats{gap:8px}.stat-card{padding:13px}.stat-value{font-size:23px}.stat-caption{font-size:9px}.panel-heading{padding:18px}.create-form{padding:17px 18px 19px}.directory-toolbar{padding:12px;flex-wrap:wrap}.directory-toolbar .search-field{max-width:none;flex-basis:100%}.account-list{padding:10px}.account-card{padding:13px}.status-badge{font-size:8px;padding:5px 7px}.account-summary,.owner-note{margin-left:0}.form-footer{align-items:flex-start;flex-direction:column}.form-footer .primary-button{width:100%}.invite-card{padding:16px;gap:11px}.invite-icon{width:34px;height:34px}.invite-link-row{flex-direction:column}.invite-link-row .primary-button{width:100%}}
-@media(prefers-reduced-motion:reduce){*,*:before,*:after{scroll-behavior:auto!important;transition:none!important}}
-</style>
-</head>
-<body>
-<div class="layout">
-<aside class="sidebar">
-  <div class="brand"><span class="brand-mark">A</span><span><span class="brand-name">Access Console</span><span class="brand-caption">единая точка управления</span></span></div>
-  <p class="nav-label">Рабочая область</p>
-  <nav class="side-nav" aria-label="Разделы панели">
-    <a class="active" href="#overview"><span class="nav-icon">◈</span>Обзор</a>
-    <a href="#new-user"><span class="nav-icon">＋</span>Новый пользователь</a>
-    <a href="#accounts"><span class="nav-icon">♙</span>Пользователи</a>
-    <a href="/passkeys"><span class="nav-icon">⚿</span>Ключи входа</a>
-    <a href="/settings"><span class="nav-icon">⚙</span>Свой пароль</a>
-  </nav>
-  <div class="sidebar-bottom">
-    <div class="admin-mini"><span class="avatar">__ADMIN_INITIAL__</span><span><strong>__ADMIN_NAME__</strong><small>Суперадминистратор</small></span></div>
-    <a class="logout" href="/logout?rd=https%3A%2F%2Fauth.bezrabotnyi.com%2Flogin">Выйти из панели</a>
-  </div>
-</aside>
-<main class="main" id="overview">
-  <div class="topline"><div class="breadcrumb"><span>Управление</span><span aria-hidden="true">/</span><strong>Доступ SSO</strong></div><div class="top-actions"><span class="secure-pill"><span class="secure-dot"></span>Защищённая сессия</span><a class="top-logout" href="/logout?rd=https%3A%2F%2Fauth.bezrabotnyi.com%2Flogin">Выйти</a></div></div>
-  <section class="hero"><div><p class="eyebrow">Администрирование SSO</p><h1>Пользователи и доступ</h1><p class="hero-copy">Создавайте учётные записи и решайте, к каким сайтам компании у них будет доступ.</p></div><div class="hero-policy"><strong>🔒 Доступ закрыт по умолчанию</strong><span>Каждое разрешение проверяется при входе на сайт.</span></div></section>
-  <section class="stats" aria-label="Сводка доступа">
+        content = """  <section class="stats" aria-label="Сводка доступа">
     <article class="stat-card"><div class="stat-top"><span>Пользователи</span><span class="stat-icon">♙</span></div><strong class="stat-value">__USER_COUNT__</strong><small class="stat-caption">обычные учётные записи</small></article>
     <article class="stat-card"><div class="stat-top"><span>Активны</span><span class="stat-icon">✓</span></div><strong class="stat-value">__ACTIVE_COUNT__</strong><small class="stat-caption">могут войти в систему</small></article>
     <article class="stat-card"><div class="stat-top"><span>Ожидают настройки</span><span class="stat-icon">…</span></div><strong class="stat-value">__PENDING_COUNT__</strong><small class="stat-caption">ещё не установили пароль</small></article>
@@ -869,9 +690,8 @@ input::placeholder{color:#a6adba}
       <div class="account-list" id="account-list">__CARDS__<div class="empty-state" id="empty-state" hidden><strong>Ничего не найдено</strong>Измените запрос или очистите поиск.</div></div>
     </section>
   </div>
-</main>
-</div>
-<script nonce="__NONCE__">
+"""
+        script = """<script nonce="__NONCE__">
 for(const picker of document.querySelectorAll("[data-site-picker]")){
   const search=picker.querySelector("[data-site-search]");
   const items=[...picker.querySelectorAll("[data-site-option]")];
@@ -902,13 +722,9 @@ if(copyButton)copyButton.addEventListener("click",async()=>{
   try{await navigator.clipboard.writeText(input.value);copyButton.textContent="Ссылка скопирована"}
   catch(error){input.focus();input.select();document.execCommand("copy");copyButton.textContent="Ссылка скопирована"}
 });
-</script>
-</body>
-</html>"""
-        page = (
-            page.replace("__ADMIN_INITIAL__", html.escape(admin[:1].upper()))
-            .replace("__ADMIN_NAME__", html.escape(admin))
-            .replace("__USER_COUNT__", str(len(managed_users)))
+</script>"""
+        content = (
+            content.replace("__USER_COUNT__", str(len(managed_users)))
             .replace("__ACTIVE_COUNT__", str(active_count))
             .replace("__PENDING_COUNT__", str(pending_count))
             .replace("__SITE_COUNT__", str(len(sites)))
@@ -919,7 +735,14 @@ if(copyButton)copyButton.addEventListener("click",async()=>{
             .replace("__CARDS__", "".join(cards) or '<div class="empty-state"><strong>Пока нет пользователей</strong>Создайте первую учётную запись в форме слева.</div>')
             .replace("__CSRF__", csrf)
             .replace("__CSRF_NAME__", csrf_name)
-            .replace("__NONCE__", nonce)
+        )
+        page = sso_ui.frame(
+            "/admin", "Пользователи и доступ", content, username=admin, is_admin=True,
+            eyebrow="Администрирование SSO",
+            intro="Создавайте учётные записи и решайте, к каким сайтам компании у них будет доступ.",
+            hero_extra='<div class="hero-policy"><strong>🔒 Доступ закрыт по умолчанию</strong>'
+                       '<span>Каждое разрешение проверяется при входе на сайт.</span></div>',
+            script=script.replace("__NONCE__", nonce),
         )
         self._send_html(page, csrf=csrf, nonce=nonce, csrf_cookie_name=csrf_name, status=status)
 
@@ -928,11 +751,11 @@ if(copyButton)copyButton.addEventListener("click",async()=>{
     ) -> None:
         csrf, csrf_name, nonce = self._csrf_value(), csrf_cookie_name_for_page(), secrets.token_urlsafe(18)
         if not INVITE_SETUP_ENABLED and not success:
-            body = (
-                '<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
-                '<meta name="viewport" content="width=device-width,initial-scale=1"><title>SSO</title><main>'
-                '<h1>Установка пароля временно недоступна</h1><p>Откройте ссылку на основном SSO.</p></main>'
-                f'<script nonce="{nonce}">history.replaceState(null,"",location.pathname)</script></html>'
+            body = sso_ui.frame(
+                "/invite", "Установка пароля временно недоступна",
+                sso_ui.notice("Откройте ссылку на основном SSO.", error=True),
+                compact=True, no_referrer=True,
+                script=f'<script nonce="{nonce}">history.replaceState(null,"",location.pathname)</script>',
             )
             self._send_html(body, csrf=csrf, nonce=nonce, csrf_cookie_name=csrf_name, status=503)
             return
@@ -941,7 +764,7 @@ if(copyButton)copyButton.addEventListener("click",async()=>{
         except Exception:
             invite = None
         if success:
-            content = '<p>Пароль установлен. Теперь можно войти.</p><a href="/login">Перейти ко входу</a>'
+            content = '<p class="panel-copy">Пароль установлен. Теперь можно войти.</p><a class="link" href="/login">Перейти ко входу</a>'
         elif invite or not token:
             token_value = html.escape(token, quote=True)
             content = (
@@ -949,28 +772,29 @@ if(copyButton)copyButton.addEventListener("click",async()=>{
                 f'<input id="invite-token" type="hidden" name="token" value="{token_value}">'
                 f'<input type="hidden" name="csrf" value="{csrf}">'
                 f'<input type="hidden" name="csrf_cookie_name" value="{csrf_name}">'
-                '<label>Пароль (не менее 12 символов)<br><input name="password" type="password" minlength="12" maxlength="1024" required autocomplete="new-password"></label><br><br>'
-                '<label>Повторите пароль<br><input name="password_confirm" type="password" minlength="12" maxlength="1024" required autocomplete="new-password"></label><br><br>'
-                '<button>Установить пароль</button></form>'
+                '<div class="form-fields">'
+                '<label class="text-field"><span>Пароль (не менее 12 символов)</span><input name="password" '
+                'type="password" minlength="12" maxlength="1024" required autocomplete="new-password"></label>'
+                '<label class="text-field"><span>Повторите пароль</span><input name="password_confirm" '
+                'type="password" minlength="12" maxlength="1024" required autocomplete="new-password"></label></div>'
+                '<div class="action-row"><button class="primary-button">Установить пароль</button></div></form>'
             )
         else:
-            content = '<a href="/login">Перейти ко входу</a>'
+            content = '<a class="link" href="/login">Перейти ко входу</a>'
             status = max(status, HTTPStatus.GONE)
         script = (
             '<script nonce="' + nonce + '">const t=new URLSearchParams(location.hash.slice(1)).get("token");'
             'history.replaceState(null,"",location.pathname);const f=document.getElementById("invite-form");'
             'if(f&&t)document.getElementById("invite-token").value=t;else if(f){f.hidden=true;'
-            'const e=document.createElement("p");e.textContent="В ссылке нет кода приглашения.";f.before(e);}</script>'
+            'const e=document.createElement("p");e.className="feedback";e.setAttribute("role","status");'
+            'e.textContent="В ссылке нет кода приглашения.";f.before(e);}</script>'
             if not token else ""
         )
-        body = (
-            '<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<title>Установка пароля SSO</title><style>body{font:16px system-ui;background:#f2f5f8;color:#17202a;margin:0}'
-            'main{max-width:540px;margin:50px auto;padding:28px;background:white;border:1px solid #dce2e9;border-radius:14px}'
-            'input{font:inherit;padding:10px;border:1px solid #aeb9c6;border-radius:8px;width:95%}button{font:inherit;padding:10px 16px;border:0;border-radius:8px;background:#1959a6;color:white}</style></head><body><main>'
-            '<h1>Задайте пароль</h1>'
-            + (f'<p>{html.escape(message)}</p>' if message else "")
-            + content + script + '</main></body></html>'
+        panel = ('<section class="panel"><div class="panel-heading"><h2>Установка пароля</h2></div>'
+                 f'<div class="panel-body">{content}</div></section>')
+        body = sso_ui.frame(
+            "/invite", "Задайте пароль", sso_ui.notice(message, error=status >= 400) + panel,
+            eyebrow="Настройки входа", compact=True, script=script,
         )
         self._send_html(body, csrf=csrf, nonce=nonce, csrf_cookie_name=csrf_name, status=status)
 
@@ -981,10 +805,8 @@ if(copyButton)copyButton.addEventListener("click",async()=>{
         enabled = passkeys_module() is not None
         signed_in = self.current_user()
         user = html.escape(signed_in or "roomhacker", quote=True)
-        menu = (
-            f'<p class="intro">Вы вошли как <strong>{user}</strong>.</p>'
-            + sso_settings.menu_html("", bool(self._admin_user()))
-            if signed_in else ""
+        account_copy = (
+            f'<p class="panel-copy account-copy">Вы вошли как <strong>{user}</strong>.</p>' if signed_in else ""
         )
         redirect_json = (
             json.dumps(redirect).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
@@ -993,15 +815,15 @@ if(copyButton)copyButton.addEventListener("click",async()=>{
             "Слишком много попыток. Повторите через 15 минут или войдите с ключом."
             if error == "wait" else "Неверный логин или пароль"
         )
-        error_html = f'<p class="err">{error_text}</p>' if error else ""
+        error_html = sso_ui.notice(error_text, error=True) if error else ""
         intro = "Войдите с ключом доступа или паролем." if enabled else "Войдите с паролем."
         passkey_html = (
-            '<button type="button" class="passkey-login" id="passkey-login">'
-            '<svg aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/>'
-            '<path d="M8 10V7a4 4 0 0 1 8 0v1"/></svg> Войти с ключом</button>'
+            '<button type="button" class="secondary-button passkey-login" id="passkey-login">'
+            f'{sso_ui.LOCK_ICON} Войти с ключом</button>'
             if enabled else ""
         )
-        passkey_link = '<div class="access-link"><a href="/passkeys">Добавить ключ входа</a></div>' if enabled else ""
+        passkey_link = '<span class="access-link"><a class="link" href="/passkeys">Добавить ключ входа</a></span>' if enabled else ""
+        divider = '<div class="divider">или пароль</div>' if enabled else ""
         passkey_script = (
             """
 async function loginWithPasskey(){
@@ -1033,47 +855,30 @@ async function loginWithPasskey(){
 }
 """ if enabled else ""
         )
-        page = f'''<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">
-<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>bezrabotnyi.com — Вход</title>
-<style>
-*{{box-sizing:border-box}}
-body{{font-family:system-ui,sans-serif;background:#111;color:#eee;display:grid;place-items:center;min-height:100vh;margin:0;padding:20px}}
-.card{{background:#1b1b1b;padding:30px;border:1px solid #383838;border-radius:16px;width:min(560px,100%);box-shadow:0 10px 40px #0008}}
-h1{{font-size:28px;line-height:1.2;margin:0 0 8px}}.intro{{color:#aaa;margin:0 0 24px}}
-label{{display:block;color:#aaa;font-size:14px;margin:12px 0 6px}}
-input{{width:100%;min-width:0;padding:12px;border-radius:10px;border:1px solid #494949;background:#111;color:#fff;font:inherit}}
-input:focus{{outline:2px solid #7da6ff;outline-offset:1px}}
-button{{font:inherit;color:#eee;cursor:pointer}}button:disabled{{opacity:.6;cursor:wait}}
-.passkey-login{{width:100%;display:flex;align-items:center;justify-content:center;gap:12px;margin:0 0 20px;padding:14px;border-radius:11px;border:1px solid #383838;background:#242424;font-size:18px;font-weight:600}}
-.passkey-login:hover{{background:#2c2c2c}}.passkey-login svg{{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}}
-.divider{{display:flex;align-items:center;gap:12px;color:#888;font-size:13px;margin:2px 0 14px}}
-.divider:before,.divider:after{{content:\"\";height:1px;background:#383838;flex:1}}
-.login-form{{padding:0;background:none;border:0;border-radius:0;width:auto;box-shadow:none}}
-.password-row{{display:flex;gap:10px;align-items:center}}.password-row input{{flex:1}}
-.password-submit{{width:58px;height:48px;flex:none;border:1px solid #493321;border-radius:10px;background:#2a1e16;color:#d39a69;font-size:22px}}
-.password-submit:hover{{background:#36251b}}.access-link{{display:flex;justify-content:flex-end;margin:18px 0 0}}
-a{{color:#aaa;text-decoration:none}}a:hover{{color:#ddd;text-decoration:underline}}
-.status{{min-height:1.5em;color:#ff806f;margin:12px 0 0}}.status:empty{{display:none}}.hint,small{{color:#888}}small{{display:block;margin-top:18px}}
-.err{{color:#ff806f;margin:0 0 12px}}
-@media(max-width:480px){{.card{{padding:22px}}h1{{font-size:24px}}}}
-</style></head><body><main class=\"card\">{menu}<h1>Войти в bezrabotnyi.com</h1>
-<p class=\"intro\">{intro}</p>{error_html}
-{passkey_html}
-<p id=\"passkey-status\" class=\"status\" aria-live=\"polite\"></p>
-<div class=\"divider\">или пароль</div>
-<form class=\"login-form\" method=\"post\" action=\"/login\">
-<label for=\"username\">Логин</label><input id=\"username\" name=\"username\" autocomplete=\"username\" value=\"{user}\">
-<label for=\"password\">Пароль</label><div class=\"password-row\">
-<input id=\"password\" name=\"password\" type=\"password\" autocomplete=\"current-password\">
-<button class=\"password-submit\" type=\"submit\" aria-label=\"Войти паролем\" title=\"Войти паролем\">↵</button></div>
-<p id=\"enrollment-status\" class=\"status\" aria-live=\"polite\"></p>
-<input id=\"redirect-path\" type=\"hidden\" name=\"rd\" value=\"{html.escape(redirect, quote=True)}\">
-<input type=\"hidden\" name=\"csrf\" value=\"{html.escape(csrf, quote=True)}\">
-<input type=\"hidden\" name=\"csrf_cookie_name\" value=\"{html.escape(csrf_cookie_name, quote=True)}\">
-</form>
-{passkey_link}
-<small>После входа вы останетесь авторизованы на сайтах *.bezrabotnyi.com.</small></main>
-<script nonce=\"{nonce}\">
+        content = f'''{error_html}
+<section class="panel">
+  <div class="panel-heading"><h2>Вход в учётную запись</h2><p>{intro}</p></div>
+  <div class="panel-body">
+    {account_copy}{passkey_html}
+    <p id="passkey-status" class="feedback" aria-live="polite"></p>
+    {divider}
+    <form class="login-form" method="post" action="/login">
+      <div class="form-fields">
+        <label class="text-field" for="username"><span>Логин</span><input id="username" name="username" autocomplete="username" value="{user}"></label>
+        <label class="text-field" for="password"><span>Пароль</span><input id="password" name="password" type="password" autocomplete="current-password"></label>
+      </div>
+      <p id="enrollment-status" class="feedback" aria-live="polite"></p>
+      <input id="redirect-path" type="hidden" name="rd" value="{html.escape(redirect, quote=True)}">
+      <input type="hidden" name="csrf" value="{html.escape(csrf, quote=True)}">
+      <input type="hidden" name="csrf_cookie_name" value="{html.escape(csrf_cookie_name, quote=True)}">
+      <div class="action-row">
+        <button class="primary-button password-submit" type="submit">Войти паролем</button>{passkey_link}
+      </div>
+    </form>
+    <p class="field-hint">После входа вы останетесь авторизованы на сайтах *.bezrabotnyi.com.</p>
+  </div>
+</section>'''
+        script = f'''<script nonce=\"{nonce}\">
 const CSRF={json.dumps(csrf)}, CSRF_COOKIE_NAME={json.dumps(csrf_cookie_name)}, REDIRECT={redirect_json};
 {LOGIN_FRAGMENT_SCRIPT}
 const loginForm=document.querySelector('.login-form');
@@ -1170,7 +975,12 @@ const addLink=document.querySelector('.access-link a');if(addLink)addLink.addEve
   }}
   finally{{addLink.removeAttribute('aria-disabled');}}
 }});
-</script></body></html>'''
+</script>'''
+        page = sso_ui.frame(
+            "/login", "Войти в bezrabotnyi.com", content, username=signed_in or "",
+            is_admin=bool(self._admin_user()) if signed_in else False,
+            eyebrow="Единый вход", compact=True, script=script,
+        )
         self._send_html(page, csrf=csrf, nonce=nonce, csrf_cookie_name=csrf_cookie_name)
 
     def _passkeys_page(self) -> None:
@@ -1186,30 +996,42 @@ const addLink=document.querySelector('.access-link a');if(addLink)addLink.addEve
         csrf_cookie_name = csrf_cookie_name_for_page()
         nonce = secrets.token_urlsafe(18)
         items = []
+        load_error = False
         if module:
             try:
                 generation = current_generation(module, user)
-                for key in module.list_credentials(user, generation):
-                    key_id = base64.urlsafe_b64encode(key["credential_id"]).decode().rstrip("=")
-                    created = time.strftime("%Y-%m-%d", time.localtime(key["created_at"]))
-                    items.append(
-                        f'<li>{html.escape(key["label"])} — {created} '
-                        f'<details><summary>Сведения об устройстве</summary>'
-                        f'<p>Логических ядер по данным браузера: {html.escape(str(key["logical_cores"]) if key["logical_cores"] is not None else "не сообщено")}</p>'
-                        f'<p><code style="white-space:pre-wrap;overflow-wrap:anywhere">{html.escape(key["user_agent"] or "User-Agent не сохранён для этого ключа")}</code></p></details> '
-                        f'<button type=\"button\" class=\"revoke\" data-id=\"{key_id}\">Удалить</button></li>'
-                    )
+                items = [sso_ui.key_row(key) for key in module.list_credentials(user, generation)]
             except Exception:
-                    items = []
-        feature = (
-            '<p>Закрытые ключи остаются в authenticator. Добавление нового ключа доступно прямо на странице входа.</p>'
-            '<ul id=\"keys\">' + ''.join(items) + '</ul>'
-            '<section id=\"revoke-panel\" hidden><label>Пароль SSO для удаления ключа'
-            '<input id=\"revoke-password\" type=\"password\" autocomplete=\"current-password\"></label>'
-            '<button type=\"button\" id=\"confirm-revoke\">Удалить ключ</button>'
-            '<button type=\"button\" id=\"cancel-revoke\">Отмена</button></section>'
-            '<p>Для удаления ключа потребуется снова ввести пароль. Вход паролем останется доступен.</p>'
-            if module else '<p>Вход по ключу сейчас отключён на этом узле.</p>'
+                load_error = True
+
+        if not module:
+            rows = '<p class="panel-copy">Вход по ключу сейчас отключён на этом узле.</p>'
+        elif load_error:
+            rows = sso_ui.notice("Не удалось загрузить ключи. Обновите страницу.", error=True)
+        elif items:
+            rows = '<ul id="keys" class="key-list">' + "".join(items) + "</ul>"
+        else:
+            rows = '<div class="empty-state"><strong>Ключей пока нет</strong>Добавьте ключ на странице входа.</div>'
+        add_key = (
+            '<div class="action-row"><a class="secondary-button" href="/login">Добавить ключ входа</a></div>'
+            if module else '<p><a class="link" href="/login">Вернуться ко входу</a></p>'
+        )
+        revoke = (
+            '<section id="revoke-panel" class="panel" hidden>'
+            '<div class="panel-heading"><h2>Удалить ключ</h2><p>Вход паролем останется доступен.</p></div>'
+            '<div class="panel-body"><label class="text-field"><span>Пароль SSO для удаления ключа</span>'
+            '<input id="revoke-password" type="password" autocomplete="current-password"></label>'
+            '<p id="status" class="feedback" aria-live="polite"></p>'
+            '<div class="action-row">'
+            '<button type="button" class="primary-button" id="confirm-revoke">Удалить ключ</button>'
+            '<button type="button" class="secondary-button" id="cancel-revoke">Отмена</button>'
+            '</div></div></section>'
+            if module else ""
+        )
+        content = (
+            '<section class="panel"><div class="panel-heading"><h2>Ваши ключи</h2>'
+            '<p>Устройства, с которых вы можете войти без пароля.</p></div>'
+            f'<div class="panel-body">{rows}{add_key}</div></section>{revoke}'
         )
         script = (
             """
@@ -1236,20 +1058,17 @@ async function confirmRevoke(){
 }
 """ if module else ""
         )
-        page = f'''<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">
-<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Ключи входа</title>
-<style>body{{font-family:system-ui,sans-serif;background:#111;color:#eee;max-width:520px;margin:3rem auto;padding:1rem}}
-input,button{{display:block;box-sizing:border-box;width:100%;margin:.6rem 0;padding:.7rem;border-radius:8px;border:1px solid #444;background:#1b1b1b;color:#eee}}
-button{{background:#2d6cdf;border:0;cursor:pointer}}li{{margin:.8rem 0}}a{{color:#9abaff}}</style></head><body>
-{sso_settings.menu_html("/passkeys", bool(self._admin_user()))}
-<h1>Ключи входа</h1><p>Пользователь: {html.escape(user)}</p>{feature}
-<p id=\"status\" aria-live=\"polite\"></p><a href=\"/login\">Вернуться ко входу</a>
-<script nonce=\"{nonce}\">const CSRF={json.dumps(csrf)}, CSRF_COOKIE_NAME={json.dumps(csrf_cookie_name)};
+        script_html = f'''<script nonce=\"{nonce}\">const CSRF={json.dumps(csrf)}, CSRF_COOKIE_NAME={json.dumps(csrf_cookie_name)};
 {script}
 document.querySelectorAll('button.revoke').forEach(b=>b.addEventListener('click',()=>revokeKey(b.dataset.id)));
 const cancel=document.getElementById('cancel-revoke');if(cancel)cancel.addEventListener('click',cancelRevoke);
 const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEventListener('click',confirmRevoke);
-</script></body></html>'''
+</script>'''
+        page = sso_ui.frame(
+            "/passkeys", "Ключи входа", content, username=user, is_admin=bool(self._admin_user()),
+            eyebrow="Настройки входа", intro=f"Ключи для учётной записи {user}.",
+            compact=True, script=script_html,
+        )
         self._send_html(page, csrf=csrf, nonce=nonce, csrf_cookie_name=csrf_cookie_name)
 
     def _visitor(self) -> str:
@@ -1573,6 +1392,7 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         page = sso_settings.settings_page(
             username=user, is_admin=bool(self._admin_user()), csrf=csrf, csrf_cookie_name=csrf_name,
             message=message, legacy=bool(account.get("legacy")), sync=self._password_sync_note(account),
+            error=status >= 400,
         )
         self._send_html(page, csrf=csrf, nonce=nonce, csrf_cookie_name=csrf_name, status=status)
 
