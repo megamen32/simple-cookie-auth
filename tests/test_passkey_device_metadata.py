@@ -40,6 +40,7 @@ class PasskeyDeviceMetadataTests(unittest.TestCase):
                 CHALLENGE_TTL_SECONDS=300,
                 RP_ID="auth.bezrabotnyi.com",
                 account_generation=Mock(return_value=b"generation"),
+                has_credentials=Mock(return_value=False),
                 rebind_password_bound_keys=Mock(return_value=0),
                 principal_for_registration=Mock(return_value=(b"user-handle", [])),
                 create_challenge=Mock(return_value=("challenge-id", b"challenge")),

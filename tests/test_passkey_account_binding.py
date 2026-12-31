@@ -187,12 +187,25 @@ class PasswordChangeKeepsPasskeyTests(PasskeyBindingCase):
                 "new_password_confirm": ["new-password-fixture"]}
         with patch.object(self.cookie_auth, "HTPASSWD", str(htpasswd)), \
                 patch.object(self.cookie_auth, "ACCESS_DB", str(db)), \
+                patch.object(self.cookie_auth, "PASSKEYS_ENABLED", True), \
+                patch.object(self.cookie_auth, "passkeys_module", lambda: module), \
                 patch.object(self.cookie_auth, "read_secret", lambda: SECRET):
             web._change_own_password(self.username, form)
         self.assertEqual(200, web.send_response.call_args.args[0], web.wfile.getvalue().decode()[:400])
         self.password_hash = htpasswd.read_text().strip().split(":", 1)[1]  # what the live file now holds
         self.assertNotIn("old-password-fixture", self.password_hash)
         self.assertEqual(200, self.sign_in(module, handler).args[0])
+
+    def test_registration_refuses_while_a_key_of_the_account_could_not_be_checked(self) -> None:
+        module, handler = FakeModule(self.store), self.handler()
+        self.enroll(module, handler)  # the account owns a key: it must not be touched blind
+        handler._passkey_failure = Mock()
+        broken = patch.object(self.store, "rebind_password_bound_keys", Mock(side_effect=RuntimeError("locked")))
+        with patch.object(self.cookie_auth, "PASSKEYS_ENABLED", True), broken, self.service():
+            handler._start_passkey_registration(
+                module, {"username": self.username, "password": "old", "label": "Mac"}
+            )
+        handler._passkey_failure.assert_called_once_with(503)
 
     def test_key_bound_to_the_password_moves_to_the_account_on_first_sign_in(self) -> None:
         """The live store on rollout day: the owner's key still carries the old binding."""

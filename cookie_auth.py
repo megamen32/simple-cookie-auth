@@ -59,6 +59,8 @@ LOGIN_PROXIES = frozenset(filter(None, os.environ.get(
     "192.168.2.100,192.168.2.1,192.168.2.5,192.168.2.75,192.168.2.101",
 ).split(",")))
 LOGIN_ATTEMPTS = login_limit.AttemptStore()
+# one writer of the mounted password file at a time; parallel changes would restore stale copies
+HTPASSWD_LOCK = threading.Lock()
 
 
 def read_site_catalog() -> list[str]:
@@ -283,9 +285,38 @@ def current_generation(module, username: str) -> bytes | None:
     return module.account_generation(secret, username, account_id(account))
 
 
-def passkey_refusal_reason(module, username: str, stored_generation: bytes) -> str:
-    """Why a stored key no longer matches its account. Only a dead key gets 'stale':
-    the page then tells the device to forget it, so a key that can still be moved never does."""
+def movable_keys_moved(module, username: str) -> bool:
+    """True when a password write can not strand a key of this account: its keys belong to the
+    account already, or there are none. False: the store or the password file could not be read,
+    or the move failed - the password must not change until that is resolved."""
+    if not PASSKEYS_ENABLED:
+        return True  # no passkeys here: a password write can not strand one
+    account = active_account(username)
+    if not account:
+        return True  # no active account: the write itself is refused elsewhere
+    if module is None:
+        return False  # enabled but broken: the keys can not be checked, so change nothing
+    try:
+        if not module.has_credentials(username):
+            return True
+    except Exception:
+        return False
+    current_hash = read_users().get(username, "")
+    if not current_hash:
+        return False
+    try:
+        module.rebind_password_bound_keys(
+            read_secret(), {username: current_hash}, {username: account_id(account)}
+        )
+    except Exception:
+        return False
+    return True
+
+
+def passkey_refusal_reason(module, username: str, stored_generation: bytes, confirmed: bool = True) -> str:
+    """Why a stored key no longer matches its account. Only a confirmed dead key gets 'stale':
+    the page then tells the device to forget it. A key that can still be moved, an account whose
+    state could not be read, or a generation that could not be checked, never counts as dead."""
     try:
         account = access_control.get_user(ACCESS_DB, username)
         current_hash = read_users().get(username, "")
@@ -293,6 +324,8 @@ def passkey_refusal_reason(module, username: str, stored_generation: bytes) -> s
         return "unavailable"
     if not account or account["status"] != "active":
         return "disabled"
+    if not confirmed or not current_hash:
+        return "unavailable"
     still_movable = module.password_generation(read_secret(), username, current_hash)
     return "unavailable" if hmac.compare_digest(still_movable, stored_generation) else "stale"
 
@@ -880,12 +913,13 @@ if(copyButton)copyButton.addEventListener("click",async()=>{
             .replace("__PENDING_COUNT__", str(pending_count))
             .replace("__SITE_COUNT__", str(len(sites)))
             .replace("__MESSAGE__", message_html)
+            .replace("__OPTIONS__", site_picker())
+            # the cards carry forms of their own: they go in before the tokens are filled in
             .replace("__INVITE__", invite_html)
+            .replace("__CARDS__", "".join(cards) or '<div class="empty-state"><strong>Пока нет пользователей</strong>Создайте первую учётную запись в форме слева.</div>')
             .replace("__CSRF__", csrf)
             .replace("__CSRF_NAME__", csrf_name)
             .replace("__NONCE__", nonce)
-            .replace("__OPTIONS__", site_picker())
-            .replace("__CARDS__", "".join(cards) or '<div class="empty-state"><strong>Пока нет пользователей</strong>Создайте первую учётную запись в форме слева.</div>')
         )
         self._send_html(page, csrf=csrf, nonce=nonce, csrf_cookie_name=csrf_name, status=status)
 
@@ -1286,7 +1320,11 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
                 return
             if not generation or not hmac.compare_digest(generation, stored["generation"]):
                 self._passkey_refusal(
-                    passkey_refusal_reason(module, username, stored["generation"]), credential_id, username
+                    passkey_refusal_reason(
+                        module, username, stored["generation"], confirmed=bool(generation)
+                    ),
+                    credential_id,
+                    username,
                 )
                 return
             response = credential["response"]
@@ -1311,7 +1349,11 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
             latest = current_generation(module, username)
             if not latest or not hmac.compare_digest(latest, stored["generation"]):
                 self._passkey_refusal(
-                    passkey_refusal_reason(module, username, stored["generation"]), credential_id, username
+                    passkey_refusal_reason(
+                        module, username, stored["generation"], confirmed=bool(latest)
+                    ),
+                    credential_id,
+                    username,
                 )
                 return
             if not module.record_success(
@@ -1364,6 +1406,9 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         if len(user_agent) > 4096:
             self._passkey_failure(400)
             return
+        if movable_keys_moved(module, username) is False:
+            self._passkey_failure(503)  # the keys of this account could not be checked: touch nothing
+            return
         generation = current_generation(module, username) if username else None
         if (
             not generation
@@ -1372,14 +1417,16 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         ):
             self._passkey_failure(401)
             return
-        wait = LOGIN_ATTEMPTS.begin(self._visitor())
+        wait = LOGIN_ATTEMPTS.begin(self._visitor(), username)
         if wait:
             self._send_login_pause(wait)
             return
         if not verify_password(username, password):
             self._passkey_failure(401)
             return
-        LOGIN_ATTEMPTS.succeed(self._visitor())
+        LOGIN_ATTEMPTS.succeed(self._visitor(), username)
+        account = active_account(username)
+        username = account["username"] if account else username  # the store's own spelling of the name
         label = " ".join(label.split())[:48] or "Passkey"
         if logical_cores is not None:
             suffix = f" · {logical_cores} ядер"
@@ -1494,14 +1541,14 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         ):
             self._passkey_failure(401)
             return
-        wait = LOGIN_ATTEMPTS.begin(self._visitor())
+        wait = LOGIN_ATTEMPTS.begin(self._visitor(), username)
         if wait:
             self._send_login_pause(wait)
             return
         if not verify_password(username, password):
             self._passkey_failure(401)
             return
-        LOGIN_ATTEMPTS.succeed(self._visitor())
+        LOGIN_ATTEMPTS.succeed(self._visitor(), username)
         try:
             api, *_ = module.webauthn_api()
             credential_id = api.base64url_to_bytes(credential_text)
@@ -1563,7 +1610,7 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         if problem:
             self._settings_page(problem, status=400)
             return
-        wait = LOGIN_ATTEMPTS.begin(self._visitor())
+        wait = LOGIN_ATTEMPTS.begin(self._visitor(), user)
         if wait:
             self._settings_page("Слишком много попыток. Повторите через %d мин." % max(1, wait // 60), status=429)
             return
@@ -1571,7 +1618,14 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         if not account or not verify_password(user, old):
             self._settings_page("Текущий пароль неверен.", status=400)
             return
-        LOGIN_ATTEMPTS.succeed(self._visitor())
+        LOGIN_ATTEMPTS.succeed(self._visitor(), user)
+        if movable_keys_moved(passkeys_module(), user) is False:
+            # a key still bound to the old password would be stranded: change nothing instead
+            self._settings_page(
+                "Не удалось проверить ключи входа. Ничего не изменено. Попробуйте ещё раз.",
+                status=503,
+            )
+            return
         if account["legacy"]:
             message, status = self._change_legacy_password(user, new)
         else:
@@ -1587,24 +1641,27 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         self._settings_page(message, status=status)
 
     def _change_legacy_password(self, user: str, new: str) -> tuple[str, int]:
-        """The owner's password lives in the mounted password file; server-44 pulls a copy every minute."""
-        try:
-            with open(HTPASSWD, "r", encoding="utf-8") as handle:
-                before = handle.read()
-            sso_settings.write_in_place(
-                HTPASSWD,
-                sso_settings.htpasswd_with_new_password(before, user, sso_settings.apr1_hash(new)),
-            )
-            if not verify_password(user, new):
-                raise OSError("written password does not verify")
-        except Exception:
+        """The owner's password lives in the mounted password file; server-44 pulls a copy every minute.
+
+        The lock keeps two parallel requests from restoring one's snapshot over the other's write."""
+        with HTPASSWD_LOCK:
             try:
-                sso_settings.write_in_place(HTPASSWD, before)
+                with open(HTPASSWD, "r", encoding="utf-8") as handle:
+                    before = handle.read()
+                sso_settings.write_in_place(
+                    HTPASSWD,
+                    sso_settings.htpasswd_with_new_password(before, user, sso_settings.apr1_hash(new)),
+                )
+                if not verify_password(user, new):
+                    raise OSError("written password does not verify")
             except Exception:
-                pass
-            print("[auth] own password change failed for the legacy account", flush=True)
-            return "Не удалось записать пароль. Ничего не изменено.", 400
-        return "Пароль изменён. Копия на запасном узле обновится в течение минуты.", 200
+                try:
+                    sso_settings.write_in_place(HTPASSWD, before)
+                except Exception:
+                    pass
+                print("[auth] own password change failed for the legacy account", flush=True)
+                return "Не удалось записать пароль. Ничего не изменено.", 400
+            return "Пароль изменён. Копия на запасном узле обновится в течение минуты.", 200
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -1780,6 +1837,15 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
             if password != confirmation:
                 self._invite_page("Пароли не совпадают. Попробуйте ещё раз.", status=400, token=token)
                 return
+            info = access_control.invite_info(ACCESS_DB, token)
+            if info and movable_keys_moved(passkeys_module(), info["username"]) is False:
+                # setting this password could strand a key: refuse without consuming the link
+                self._invite_page(
+                    "Сервис ключей входа недоступен. Ничего не изменено, попробуйте ещё раз.",
+                    status=503,
+                    token=token,
+                )
+                return
             try:
                 username = access_control.consume_invite(ACCESS_DB, token, password)
             except Exception:
@@ -1855,7 +1921,7 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         username = data.get("username", [""])[0].strip()
         password = data.get("password", [""])[0]
         redirect = safe_rd(data.get("rd", [DEFAULT_REDIRECT])[0])
-        wait = LOGIN_ATTEMPTS.begin(self._visitor())
+        wait = LOGIN_ATTEMPTS.begin(self._visitor(), username)
         if wait:
             if ajax_login:
                 self._send_login_pause(wait)
@@ -1869,7 +1935,7 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
             return
         verified_username = authenticate_password(username, password)
         if verified_username:
-            LOGIN_ATTEMPTS.succeed(self._visitor())
+            LOGIN_ATTEMPTS.succeed(self._visitor(), verified_username)
             session_cookie = (
                 f"{COOKIE_NAME}={make_token(verified_username)}; Domain={COOKIE_DOMAIN}; "
                 f"Path=/; Max-Age={SESSION_TTL}; Secure; HttpOnly; SameSite=Lax"

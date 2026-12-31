@@ -54,6 +54,11 @@ def validate_password_change(old: str, new: str, confirm: str) -> str | None:
         return "Новые пароли не совпадают."
     if not MIN_PASSWORD <= len(new) <= MAX_PASSWORD:
         return f"Новый пароль должен быть от {MIN_PASSWORD} до {MAX_PASSWORD} символов."
+    if len(new.encode()) > 256:
+        # openssl reads one line of at most 256 bytes for APR1: a longer password silently loses its tail
+        return "Новый пароль длиннее 256 байт — такой пароль не поддерживается."
+    if "\n" in new or "\r" in new:
+        return "Новый пароль не должен содержать перевод строки."
     if new == old:
         return "Новый пароль должен отличаться от текущего."
     return None

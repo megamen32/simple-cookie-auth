@@ -264,6 +264,22 @@ def list_credentials(username: str, generation: bytes) -> list[dict[str, Any]]:
         conn.close()
 
 
+def has_credentials(username: str) -> bool:
+    """Any key of this account at all; a password write without keys can not strand one."""
+    if not DB_PATH.exists() and not READY_PATH.exists():
+        return False
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM credentials WHERE username=? LIMIT 1", (username,)
+        ).fetchone()
+        return row is not None
+    except Exception as exc:
+        raise PasskeyStoreError("passkey store unavailable") from exc
+    finally:
+        conn.close()
+
+
 def get_credential(credential_id: bytes) -> dict[str, Any] | None:
     conn = _connect()
     try:

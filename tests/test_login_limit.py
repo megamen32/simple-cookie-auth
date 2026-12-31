@@ -53,6 +53,24 @@ class AttemptStoreTests(unittest.TestCase):
         store.succeed("203.0.113.9")
         self.assertEqual(0, store.begin("203.0.113.9"))
 
+    def test_one_account_success_does_not_free_another_accounts_failures(self):
+        store = login_limit.AttemptStore(clock=lambda: 5.0)
+        for _ in range(3):
+            store.begin("203.0.113.9", "victim")
+        store.succeed("203.0.113.9", "attacker")
+        self.assertGreater(store.begin("203.0.113.9", "victim"), 0)
+        store.succeed("203.0.113.9", "victim")
+        self.assertEqual(0, store.begin("203.0.113.9", "victim"))
+
+    def test_failures_of_every_account_count_toward_the_address_pause(self):
+        store = login_limit.AttemptStore(clock=lambda: 5.0)
+        store.begin("203.0.113.9", "a")
+        store.begin("203.0.113.9", "b")
+        self.assertEqual(0, store.begin("203.0.113.9", "c"))
+        self.assertGreater(store.begin("203.0.113.9", "a"), 0)
+        store.succeed("203.0.113.9", "c")
+        self.assertEqual(0, store.begin("203.0.113.9", "a"))
+
     def test_one_visitor_does_not_pause_another(self):
         store = login_limit.AttemptStore(clock=lambda: 5.0)
         for _ in range(3):
@@ -60,9 +78,23 @@ class AttemptStoreTests(unittest.TestCase):
         self.assertEqual(0, store.begin("203.0.113.10"))
 
     def test_old_attempts_expire(self):
-        store = login_limit.AttemptStore(clock=lambda: 5.0)
-        store._attempts["203.0.113.9"] = (5.0 - login_limit.WINDOW_SECONDS,)
-        self.assertEqual(0, login_limit.retry_after(store._attempts["203.0.113.9"], 5.0))
+        now = [5.0 - login_limit.WINDOW_SECONDS]
+        store = login_limit.AttemptStore(clock=lambda: now[0])
+        for _ in range(3):
+            store.begin("203.0.113.9")
+        now[0] = 5.0
+        self.assertEqual(0, store.begin("203.0.113.9"))
+
+    def test_the_pause_ends_when_the_oldest_attempt_expires(self):
+        now = [100.0]
+        store = login_limit.AttemptStore(clock=lambda: now[0])
+        store.begin("203.0.113.9", "u")
+        now[0] += 60
+        store.begin("203.0.113.9", "u")
+        now[0] += 60
+        store.begin("203.0.113.9", "u")
+        wait = store.begin("203.0.113.9", "u")
+        self.assertEqual(int(login_limit.WINDOW_SECONDS - 120 + 0.999), wait)
 
 
 if __name__ == "__main__":

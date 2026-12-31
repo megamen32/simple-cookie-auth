@@ -51,29 +51,44 @@ def retry_after(attempts, now):
     live = recent(attempts, now)
     if len(live) < MAX_FAILURES:
         return 0
-    return max(1, int(WINDOW_SECONDS - (now - live[-1]) + 0.999))
+    return max(1, int(live[0] + WINDOW_SECONDS - now + 0.999))
 
 
 class AttemptStore:
-    """Attempts are booked before the slow password check, so parallel guesses count too."""
+    """Attempts are booked before the slow password check, so parallel guesses count too.
+
+    Attempts are kept per account, so one account's success frees only its own failures:
+    a success must never clear another account's path to the pause.
+    """
 
     def __init__(self, clock=time.monotonic):
         self._clock = clock
         self._lock = threading.Lock()
         self._attempts = {}
 
-    def begin(self, address):
+    def begin(self, address, account=""):
         key, now = bucket(address), self._clock()
         with self._lock:
-            attempts = self._attempts.get(key, ())
+            per_account = {name: recent(times, now) for name, times in self._attempts.get(key, {}).items()}
+            attempts = tuple(t for times in per_account.values() for t in times)
             wait = retry_after(attempts, now)
             if wait:
                 return wait
             if len(self._attempts) >= MAX_ADDRESSES:
-                self._attempts = {k: v for k, v in self._attempts.items() if recent(v, now)}
-            self._attempts[key] = recent(attempts, now) + (now,)
+                self._attempts = {
+                    key: {name: times for name, times in per.items() if times}
+                    for key, per in self._attempts.items()
+                }
+                self._attempts = {key: per for key, per in self._attempts.items() if per}
+            per_account[account] = per_account.get(account, ()) + (now,)
+            self._attempts[key] = per_account
             return 0
 
-    def succeed(self, address):
+    def succeed(self, address, account=""):
         with self._lock:
-            self._attempts.pop(bucket(address), None)
+            key = bucket(address)
+            per_account = self._attempts.get(key)
+            if per_account is not None:
+                per_account.pop(account, None)
+                if not per_account:
+                    self._attempts.pop(key, None)

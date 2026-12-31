@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 import access_control
 import cookie_auth
 import login_limit
+import passkeys
 import sso_settings
 
 ORIGIN = "https://auth.bezrabotnyi.com"
@@ -56,7 +57,13 @@ class PasswordFormTests(unittest.TestCase):
     def test_spaces_are_part_of_the_password(self):
         padded = "  twelve ch  "  # 13 characters; stripped it would fall under the minimum
         self.assertIsNone(sso_settings.validate_password_change(OLD, padded, padded))
-        self.assertNotEqual(sso_settings.apr1_hash(padded), sso_settings.apr1_hash(padded.strip()))
+        with tempfile.TemporaryDirectory() as temp:
+            db, pw = Path(temp) / "access.sqlite3", Path(temp) / "htpasswd"
+            access_control.initialize(db, [], {"owner": "fixture"})
+            pw.write_text("owner:" + sso_settings.apr1_hash(padded) + "\n")
+            with patch.object(cookie_auth, "ACCESS_DB", str(db)), patch.object(cookie_auth, "HTPASSWD", str(pw)):
+                self.assertTrue(cookie_auth.verify_password("owner", padded))
+                self.assertFalse(cookie_auth.verify_password("owner", padded.strip()))
         self.assertNotIn(padded, sso_settings.apr1_hash(padded))
 
 
@@ -122,6 +129,14 @@ class SyncNoteTests(unittest.TestCase):
         self.assertIn("НЕ обновлена", sso_settings.sync_note(self.live, "stale 1800000000", 90000))
 
 
+class PasswordPolicyTests(unittest.TestCase):
+    def test_newline_and_overlong_passwords_are_refused_before_any_hash(self):
+        self.assertIn("перевод строки", sso_settings.validate_password_change("old" * 4, "good" * 4 + "\n", "good" * 4 + "\n"))
+        self.assertIn("256", sso_settings.validate_password_change("old" * 4, "x" * 300, "x" * 300))
+        self.assertIn("перевод строки", sso_settings.validate_password_change("old" * 4, "good" * 4 + "\r", "good" * 4 + "\r"))
+        self.assertIsNone(sso_settings.validate_password_change("old" * 4, "x" * 250, "x" * 250))
+
+
 class MenuAndPageTests(unittest.TestCase):
     def test_one_menu_with_the_admin_link_only_for_the_admin(self):
         user_menu = sso_settings.menu_html("/settings", False)
@@ -168,6 +183,13 @@ class ServiceCase(unittest.TestCase):
             replacement = patch.object(cookie_auth, name, value)
             replacement.start()
             self.addCleanup(replacement.stop)
+        # no key of these fixture accounts was ever registered: a checked move sees none
+        store = patch.object(passkeys, "has_credentials", lambda username: False)
+        store.start()
+        self.addCleanup(store.stop)
+        module = patch.object(cookie_auth, "passkeys_module", lambda: passkeys)
+        module.start()
+        self.addCleanup(module.stop)
 
     def works(self, user, password):
         return cookie_auth.authenticate_password(user, password) == user
@@ -198,6 +220,41 @@ class ServiceCase(unittest.TestCase):
 
 
 class OwnPasswordChangeTests(ServiceCase):
+    def test_a_password_does_not_change_while_a_key_of_the_account_could_not_be_checked(self):
+        # a key bound to the old password would be stranded by the change: refuse until checked
+        with patch.object(cookie_auth, "PASSKEYS_ENABLED", True), \
+                patch.object(cookie_auth, "passkeys_module", lambda: None):
+            status, page = self.post("/settings", self.password_form(OLD, NEW), user="managed")
+        self.assertEqual(503, status)
+        self.assertIn("Ничего не изменено", page)
+        self.assertTrue(self.works("managed", OLD))
+
+    def test_with_passkey_support_off_the_password_changes_without_a_key_check(self):
+        with patch.object(cookie_auth, "PASSKEYS_ENABLED", False), \
+                patch.object(cookie_auth, "passkeys_module", lambda: None):
+            status, page = self.post("/settings", self.password_form(OLD, NEW), user="managed")
+        self.assertEqual(200, status)
+        self.assertTrue(self.works("managed", NEW))
+
+    def test_a_key_still_bound_to_the_password_blocks_the_change_until_the_store_answers(self):
+        with patch.object(cookie_auth, "PASSKEYS_ENABLED", True), \
+                patch.object(passkeys, "has_credentials", lambda username: True), \
+                patch.object(passkeys, "rebind_password_bound_keys", Mock(side_effect=RuntimeError("locked"))) as move:
+            status, page = self.post("/settings", self.password_form(OLD, NEW), user="managed")
+        self.assertEqual(503, status)
+        self.assertIn("Ничего не изменено", page)
+        self.assertTrue(self.works("managed", OLD))
+        move.assert_called_once()
+
+    def test_the_key_move_runs_before_the_password_is_replaced(self):
+        with patch.object(cookie_auth, "PASSKEYS_ENABLED", True), \
+                patch.object(passkeys, "has_credentials", lambda username: True), \
+                patch.object(passkeys, "rebind_password_bound_keys", Mock(return_value=1)) as move:
+            status, _ = self.post("/settings", self.password_form(OLD, NEW), user="managed")
+        self.assertEqual(200, status)
+        move.assert_called_once()
+        self.assertTrue(self.works("managed", NEW))
+
     def test_managed_user_changes_own_password_and_the_old_one_stops_working(self):
         status, page = self.post("/settings", self.password_form(OLD, NEW), user="managed")
         self.assertEqual(200, status)
@@ -218,6 +275,18 @@ class OwnPasswordChangeTests(ServiceCase):
         self.assertEqual(400, status)
         self.assertIn("от 12 до 1024 символов", page)
         self.assertTrue(self.works("managed", OLD))
+
+    def test_a_reset_link_does_not_consume_while_a_key_of_the_account_is_unchecked(self):
+        token, _ = access_control.issue_reset_invite(self.db, "managed")
+        store = patch.object(passkeys, "has_credentials", lambda username: True)
+        move = patch.object(passkeys, "rebind_password_bound_keys", Mock(side_effect=RuntimeError("locked")))
+        with patch.object(cookie_auth, "PASSKEYS_ENABLED", True), store, move:
+            status, page = self.post("/invite", {"token": token, "password": NEW, "password_confirm": NEW}, user=None)
+        self.assertEqual(503, status)
+        self.assertTrue(self.works("managed", OLD))
+        status, page = self.post("/invite", {"token": token, "password": NEW, "password_confirm": NEW}, user=None)
+        self.assertEqual(200, status)
+        self.assertTrue(self.works("managed", NEW))
 
     def test_owner_changes_password_in_the_mounted_file_itself(self):
         inode = os.stat(self.htpasswd).st_ino
@@ -277,6 +346,8 @@ class SignedInPagesTests(ServiceCase):
                        'name="username" value="managed"'):
             self.assertIn(needle, page)
         self.assertNotIn('name="username" value="owner"', page)
+        self.assertNotIn("__CSRF__", page)  # the cards are inserted before the tokens are filled in
+        self.assertNotIn("__CSRF_NAME__", page)
         access_control.update_user(self.db, "managed", [SITE], "disabled")
         page = self.page("_admin_page", "owner")._send_html.call_args.args[0]
         self.assertNotIn('value="reset"', page)
@@ -294,6 +365,55 @@ class SignedInPagesTests(ServiceCase):
         status, page = self.post("/admin", {"action": "reset", "username": "owner"}, user="owner")
         self.assertEqual(400, status)
         self.assertIn("только обычной учётной записи", page)
+
+
+class KeySafetyTests(ServiceCase):
+    """Only a confirmed dead key is named for forgetting; an unreadable store answers 'unavailable'."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        enabled = patch.object(cookie_auth, "PASSKEYS_ENABLED", True)
+        enabled.start()
+        self.addCleanup(enabled.stop)
+
+    def test_a_write_is_safe_when_the_account_has_no_keys_or_is_absent(self):
+        module = Mock()
+        module.has_credentials = Mock(return_value=False)
+        self.assertTrue(cookie_auth.movable_keys_moved(module, "managed"))
+        module.has_credentials.assert_called_once_with("managed")
+        self.assertTrue(cookie_auth.movable_keys_moved(Mock(), "nobody"))
+
+    def test_keys_must_be_moved_before_a_write_and_a_failed_move_refuses_it(self):
+        module = Mock()
+        module.has_credentials = Mock(return_value=True)
+        module.rebind_password_bound_keys = Mock(return_value=1)
+        self.assertTrue(cookie_auth.movable_keys_moved(module, "managed"))
+        self.assertEqual("managed", list(module.rebind_password_bound_keys.call_args.args[1])[0])
+        module.rebind_password_bound_keys = Mock(side_effect=RuntimeError("busy"))
+        self.assertFalse(cookie_auth.movable_keys_moved(module, "managed"))
+
+    def test_an_unreadable_password_file_never_lets_a_write_through(self):
+        module = Mock()
+        module.has_credentials = Mock(return_value=True)
+        with patch.object(cookie_auth, "read_users", Mock(return_value={})):
+            self.assertFalse(cookie_auth.movable_keys_moved(module, "managed"))
+
+    def test_only_a_confirmed_dead_key_is_named_for_forgetting(self):
+        module = Mock()
+        module.password_generation = Mock(return_value=b"generation-of-the-current-password")
+        self.assertEqual("stale", cookie_auth.passkey_refusal_reason(module, "managed", b"another-generation", confirmed=True))
+        self.assertEqual("unavailable", cookie_auth.passkey_refusal_reason(module, "managed", b"another-generation", confirmed=False))
+        self.assertEqual(
+            "unavailable",
+            cookie_auth.passkey_refusal_reason(module, "managed", b"generation-of-the-current-password", confirmed=True),
+        )
+
+    def test_an_unreadable_store_or_account_is_never_a_dead_key(self):
+        module = Mock()
+        with patch.object(cookie_auth, "read_users", Mock(return_value={})):
+            self.assertEqual("unavailable", cookie_auth.passkey_refusal_reason(module, "managed", b"any", confirmed=True))
+        access_control.update_user(self.db, "managed", [SITE], "disabled")
+        self.assertEqual("disabled", cookie_auth.passkey_refusal_reason(module, "managed", b"any", confirmed=True))
 
 
 class ResetLinkTests(ServiceCase):
