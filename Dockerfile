@@ -21,7 +21,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir --requirement /app/requirements.txt
-COPY cookie_auth.py passkeys.py access_control.py login_limit.py sso_settings.py sites.json /app/
+COPY cookie_auth.py passkeys.py access_control.py login_limit.py sso_settings.py sso_ui.py sso.css sites.json /app/
 COPY --from=grants-build /service-grants /app/service-grants
 
 HEALTHCHECK --interval=30s --timeout=4s --retries=3 \
