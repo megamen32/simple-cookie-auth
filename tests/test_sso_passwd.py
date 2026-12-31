@@ -87,5 +87,29 @@ class SsoPasswdTests(unittest.TestCase):
         self.assertEqual([OLD_LINE, OLD_LINE], written[1:], written)
 
 
+    def test_a_password_longer_than_256_characters_is_refused(self):
+        long_password = "x" * 257  # openssl apr1 reads at most 256 bytes: the tail would be lost silently
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, body in (("ssh", FAKE_SSH), ("sudo", fake_sudo())):
+                fake = Path(tmp) / name
+                fake.write_text(body)
+                fake.chmod(0o755)
+            run = subprocess.run(
+                ["bash", str(SCRIPT)],
+                input=f"{long_password}\n{long_password}\n",
+                capture_output=True,
+                text=True,
+                env={
+                    **os.environ,
+                    "PATH": tmp + os.pathsep + os.environ["PATH"],
+                    "OLD_LINE": OLD_LINE,
+                },
+                timeout=30,
+            )
+        self.assertNotEqual(0, run.returncode)
+        self.assertIn("256", run.stderr)
+        self.assertIn("Ничего не менял", run.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
