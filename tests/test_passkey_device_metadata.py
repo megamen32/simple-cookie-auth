@@ -33,12 +33,15 @@ class PasskeyDeviceMetadataTests(unittest.TestCase):
             handler = object.__new__(cookie_auth.Handler)
             handler.current_user = lambda: None
             handler.headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)"}
+            handler.client_address = ("203.0.113.9", 40000)
             handler._passkey_failure = Mock()
             handler._send_json = Mock()
             module = SimpleNamespace(
                 CHALLENGE_TTL_SECONDS=300,
                 RP_ID="auth.bezrabotnyi.com",
                 account_generation=Mock(return_value=b"generation"),
+                has_credentials=Mock(return_value=False),
+                rebind_password_bound_keys=Mock(return_value=0),
                 principal_for_registration=Mock(return_value=(b"user-handle", [])),
                 create_challenge=Mock(return_value=("challenge-id", b"challenge")),
                 webauthn_api=Mock(return_value=(
@@ -55,6 +58,8 @@ class PasskeyDeviceMetadataTests(unittest.TestCase):
                 )),
             )
             with patch.object(cookie_auth, "read_users", return_value={"roomhacker": "hash"}), \
+                 patch.object(cookie_auth.access_control, "get_user", return_value={
+                     "username": "roomhacker", "status": "active", "legacy": 1}), \
                  patch.object(cookie_auth, "verify_password", return_value=True), \
                  patch.object(cookie_auth, "read_secret", return_value=b"test-signing-secret"):
                 handler._start_passkey_registration(module, {

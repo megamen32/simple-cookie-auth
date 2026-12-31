@@ -191,7 +191,7 @@ def invite_info(path: str | Path, token: str):
             "JOIN users u USING(username) WHERE i.token_hash=? AND i.used_at IS NULL AND i.expires_at>=?",
             (token_hash, now),
         ).fetchone()
-        return dict(row) if row and row["status"] == "pending" else None
+        return dict(row) if row and row["status"] in ("pending", "active") else None
 
 
 def is_admin(path: str | Path, username: str) -> bool:
@@ -239,6 +239,36 @@ def create_invite(path: str | Path, username: str, display_name: str, selected_s
     return token, now + ttl
 
 
+def issue_reset_invite(path: str | Path, username: str, ttl: int = INVITE_TTL):
+    """One-time link that sets a new password for an existing managed account.
+
+    The legacy owner's password lives in the password file, not here: no reset link.
+    """
+    username = username.strip()
+    if not valid_username(username):
+        raise ValueError("invalid username")
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    now = int(time.time())
+    with connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        user = db.execute(
+            "SELECT status,legacy FROM users WHERE username=?", (username,)
+        ).fetchone()
+        if not user or user["legacy"] or user["status"] not in ("active", "pending"):
+            db.rollback()
+            raise ValueError("account cannot be reset")
+        db.execute(
+            "UPDATE invites SET used_at=? WHERE username=? AND used_at IS NULL", (now, username)
+        )
+        db.execute(
+            "INSERT INTO invites(token_hash,username,expires_at) VALUES(?,?,?)",
+            (token_hash, username, now + ttl),
+        )
+        db.commit()
+    return token, now + ttl
+
+
 def consume_invite(path: str | Path, token: str, password: str) -> str | None:
     if len(password) < 12 or len(password) > 1024:
         return None
@@ -257,7 +287,7 @@ def consume_invite(path: str | Path, token: str, password: str) -> str | None:
         user = db.execute(
             "SELECT status FROM users WHERE username=?", (invite["username"],)
         ).fetchone()
-        if not user or user["status"] != "pending":
+        if not user or user["status"] not in ("pending", "active"):
             db.rollback()
             return None
         db.execute(
