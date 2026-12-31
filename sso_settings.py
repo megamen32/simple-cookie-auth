@@ -98,12 +98,12 @@ def write_in_place(path: str, content: str) -> None:
         os.fsync(handle.fileno())
 
 
-def sync_note(live_text: str, receipt_text: str, live_age: int) -> str:
+def sync_note(live_text: str, receipt_text: str, live_age: int, *, password_changed: bool = False) -> str:
     """What the owner reads about the spare copy of the password file.
 
     server-44 writes the receipt back after it made its copy equal: the digest of the
     file it copied and the time. `live_age` is how many seconds ago the live file changed.
-    No receipt ever written means this installation has no spare copy: nothing to say.
+    Show a pending copy only in the response to a successful password change.
     """
     lines = receipt_text.split()
     if lines[:1] and lines[0] == hashlib.sha256(live_text.encode()).hexdigest():
@@ -113,7 +113,7 @@ def sync_note(live_text: str, receipt_text: str, live_age: int) -> str:
             when = ""
         return "Копия пароля на запасном узле (server-44 и Home Assistant) синхронизирована" + when + "."
     if live_age < SYNC_GRACE_SECONDS:
-        return "Копия пароля на запасном узле обновляется (около минуты)."
+        return "Копия пароля на запасном узле обновляется (около минуты)." if password_changed else ""
     if not lines:
         return ""
     return ("Копия пароля на запасном узле НЕ обновлена дольше четырёх минут. "
@@ -124,7 +124,7 @@ def settings_page(
     *, username: str, is_admin: bool, csrf: str, csrf_cookie_name: str,
     message: str = "", legacy: bool = False, sync: str = "", error: bool = False,
 ) -> str:
-    """The signed-in settings page: own password, where keys are added, the sync state."""
+    """The signed-in settings page: own password and the spare-copy status."""
     hidden = (
         f'<input type="hidden" name="csrf" value="{html.escape(csrf, quote=True)}">'
         f'<input type="hidden" name="csrf_cookie_name" value="{html.escape(csrf_cookie_name, quote=True)}">'
@@ -145,13 +145,6 @@ def settings_page(
     </form>
     {sync_html}
   </div>
-</section>
-<section class="panel">
-  <div class="panel-heading"><h2>Ключи входа</h2><p>Чтобы добавить ключ этого устройства, введите пароль на странице входа.</p></div>
-  <div class="panel-body"><div class="action-row">
-    <a class="secondary-button" href="/login">Добавить ключ</a>
-    <a class="link" href="/passkeys">Мои ключи</a>
-  </div></div>
 </section>'''
     return frame("/settings", "Свой пароль", content, username=username, is_admin=is_admin,
                  eyebrow="Настройки входа", intro=f"Вы меняете пароль для {username}.", compact=True)
