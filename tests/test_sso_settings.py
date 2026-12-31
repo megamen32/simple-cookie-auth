@@ -118,12 +118,14 @@ class SyncNoteTests(unittest.TestCase):
         self.assertIn("синхронизирована в 23:22", note)
 
     def test_no_receipt_yet_means_updating_and_a_stopped_copy_is_named(self):
-        self.assertIn("обновляется (около минуты)", sso_settings.sync_note(self.live, "", 30))
+        self.assertIn("обновляется (около минуты)", sso_settings.sync_note(self.live, "", 30, password_changed=True))
         self.assertEqual("", sso_settings.sync_note(self.live, "", 90000))  # no spare copy here at all
         failed = sso_settings.sync_note(self.live, "old 1800000000", 90000)
         self.assertIn("НЕ обновлена", failed)
         self.assertIn("server-44", failed)
-        self.assertIn("обновляется (около минуты)", sso_settings.sync_note(self.live, "old 1800000000", 30))
+        self.assertIn("обновляется (около минуты)", sso_settings.sync_note(self.live, "old 1800000000", 30, password_changed=True))
+        self.assertEqual("", sso_settings.sync_note(self.live, "", 30))
+        self.assertEqual("", sso_settings.sync_note(self.live, "old 1800000000", 30))
 
     def test_receipt_of_another_file_version_means_failed(self):
         self.assertIn("НЕ обновлена", sso_settings.sync_note(self.live, "stale 1800000000", 90000))
@@ -145,7 +147,7 @@ class MenuAndPageTests(unittest.TestCase):
         self.assertNotIn('href="/admin"', user_menu)
         self.assertIn('href="/admin"', sso_settings.menu_html("", True))
 
-    def test_settings_page_escapes_and_links_to_the_existing_key_flow(self):
+    def test_settings_page_escapes_and_links_to_keys_only_in_the_menu(self):
         page = sso_settings.settings_page(
             username="ro<ot>", is_admin=False, csrf="c", csrf_cookie_name="n",
             message="<b>no</b>", legacy=True, sync="<i>no</i>",
@@ -156,8 +158,12 @@ class MenuAndPageTests(unittest.TestCase):
         self.assertIn('<p class="sync">', page)
         for needle in ('action="/settings"', 'name="action" value="password"', 'name="old_password"',
                        'name="new_password"', 'name="new_password_confirm"', 'autocomplete="current-password"',
-                       'href="/login"', 'href="/passkeys"'):
+                       'href="/passkeys"'):
             self.assertIn(needle, page)
+        self.assertEqual(1, page.count('href="/passkeys"'))
+        self.assertNotIn("<h2>Ключи входа</h2>", page)
+        self.assertNotIn("Добавить ключ", page)
+        self.assertNotIn("Мои ключи", page)
         for managed in (dict(username="u", is_admin=False, csrf="c", csrf_cookie_name="n", sync="spare copy"),
                         dict(username="u", is_admin=False, csrf="c", csrf_cookie_name="n", legacy=True, sync="")):
             self.assertNotIn('<p class="sync">', sso_settings.settings_page(**managed))
@@ -262,6 +268,19 @@ class OwnPasswordChangeTests(ServiceCase):
         self.assertTrue(self.works("managed", NEW))
         self.assertFalse(self.works("managed", OLD))
         self.assertTrue(self.works("owner", OLD))  # the owner's password file is not touched
+
+    def test_spare_copy_is_pending_only_in_the_successful_legacy_password_change_response(self):
+        pending = "Копия пароля на запасном узле обновляется"
+        settings = self.form("/settings", {}, user="owner")
+        settings.do_GET()
+        self.assertEqual(200, settings.send_response.call_args.args[0])
+        self.assertNotIn(pending, settings.wfile.getvalue().decode())
+        status, page = self.post("/settings", self.password_form("not-the-password", NEW), user="owner")
+        self.assertEqual(400, status)
+        self.assertNotIn(pending, page)
+        status, page = self.post("/settings", self.password_form(OLD, NEW), user="owner")
+        self.assertEqual(200, status)
+        self.assertIn(pending, page)
 
     def test_wrong_current_password_changes_nothing(self):
         status, page = self.post("/settings", self.password_form("not-the-password", NEW), user="managed")

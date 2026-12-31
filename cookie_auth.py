@@ -1379,7 +1379,7 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
             print("[auth] passkey revocation rejected", flush=True)
             self._passkey_failure()
 
-    def _settings_page(self, message: str = "", status: int = 200) -> None:
+    def _settings_page(self, message: str = "", status: int = 200, *, password_changed: bool = False) -> None:
         user = self.current_user()
         if not user:
             self.send_response(HTTPStatus.FOUND)
@@ -1391,12 +1391,12 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
         account = active_account(user) or {}
         page = sso_settings.settings_page(
             username=user, is_admin=bool(self._admin_user()), csrf=csrf, csrf_cookie_name=csrf_name,
-            message=message, legacy=bool(account.get("legacy")), sync=self._password_sync_note(account),
-            error=status >= 400,
+            message=message, legacy=bool(account.get("legacy")),
+            sync=self._password_sync_note(account, password_changed=password_changed), error=status >= 400,
         )
         self._send_html(page, csrf=csrf, nonce=nonce, csrf_cookie_name=csrf_name, status=status)
 
-    def _password_sync_note(self, account: dict) -> str:
+    def _password_sync_note(self, account: dict, *, password_changed: bool) -> str:
         """For the owner: is the spare copy of the password file equal to the live one."""
         if not account.get("legacy"):
             return ""
@@ -1411,7 +1411,7 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
             age = max(0, int(time.time() - os.stat(HTPASSWD).st_mtime))
         except OSError:
             return sso_settings.sync_note("", "", sso_settings.SYNC_GRACE_SECONDS)
-        return sso_settings.sync_note(live, receipt, age)
+        return sso_settings.sync_note(live, receipt, age, password_changed=password_changed)
 
     def _settings_post(self) -> None:
         data = self._form_data()
@@ -1458,7 +1458,7 @@ const confirm=document.getElementById('confirm-revoke');if(confirm)confirm.addEv
                 message, status = "Пароль изменён. Ключи входа продолжают работать.", 200
         if status == 200:
             print("[auth] password changed in the web for %s" % user, flush=True)
-        self._settings_page(message, status=status)
+        self._settings_page(message, status=status, password_changed=status == 200)
 
     def _change_legacy_password(self, user: str, new: str) -> tuple[str, int]:
         """The owner's password lives in the mounted password file; server-44 pulls a copy every minute.
